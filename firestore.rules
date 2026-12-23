@@ -1,0 +1,92 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===== EREPAW WELFARE SYSTEM: everything is under erepaw/main =====
+    match /erepaw/main {
+      function loginDoc(p) { return /databases/$(database)/documents/erepaw/main/logins/$(p); }
+      function signedIn() { return request.auth != null; }
+      // The permanent administrator. The address must be verified, so nobody can claim it by signing up first.
+      function isOwner() {
+        return signedIn() && request.auth.token.email == 'tprincenana@gmail.com' && request.auth.token.email_verified == true;
+      }
+      function hasLogin() { return signedIn() && exists(loginDoc(request.auth.uid)); }
+      function me() { return get(loginDoc(request.auth.uid)).data; }
+      function active() { return hasLogin() && me().active == true; }
+      function isAdmin() { return isOwner() || (active() && me().role == 'admin'); }
+      function isStaff() { return isAdmin() || (active() && me().role == 'executive'); }
+      function canRecord() { return isAdmin() || (active() && me().role == 'executive' && me().treasurer == true); }
+
+      // uid -> member and role. This is what every permission is based on.
+      match /logins/{uid} {
+        allow get: if isAdmin() || (signedIn() && request.auth.uid == uid);
+        allow list: if isAdmin();
+        allow create: if isAdmin() || (canRecord()
+          && request.resource.data.keys().hasOnly(['memberId', 'role', 'treasurer', 'active'])
+          && request.resource.data.role == 'member' && request.resource.data.treasurer == false);
+        allow update, delete: if isAdmin();
+      }
+
+      // username -> hidden sign-in address. Read one at a time before sign-in; cannot be listed.
+      match /usernames/{name} {
+        allow get: if true;
+        allow list: if isAdmin();
+        allow create: if canRecord();
+        allow update, delete: if isAdmin();
+      }
+
+      match /users/{id} {
+        allow get: if isStaff() || (active() && me().memberId == id);
+        allow list: if isStaff();
+        allow create: if isAdmin() || (canRecord() && request.resource.data.id == id
+          && request.resource.data.role == 'member' && request.resource.data.title == '');
+        allow update: if isAdmin() || (active() && me().memberId == id
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'defaultPw'])
+          && request.resource.data.name is string && request.resource.data.name.size() < 120
+          && request.resource.data.phone is string && request.resource.data.phone.size() < 40);
+        allow delete: if isAdmin();
+      }
+
+      match /payments/{id} {
+        allow read: if isStaff() || (active() && resource.data.userId == me().memberId);
+        allow create: if isAdmin() || (canRecord() && request.resource.data.id == id
+          && request.resource.data.by == me().memberId && request.resource.data.void == false
+          && request.resource.data.amount is number && request.resource.data.amount > 0
+          && id.split('_')[0] == request.resource.data.userId && id.split('_')[1] == request.resource.data.month);
+        allow update, delete: if isAdmin();
+      }
+
+      match /expenses/{id} {
+        allow read: if isStaff();
+        allow create: if isAdmin() || (canRecord() && request.resource.data.amount is number && request.resource.data.amount > 0);
+        allow update, delete: if isAdmin();
+      }
+
+      match /announcements/{id} {
+        allow read: if isStaff() || active();
+        allow write: if isStaff();
+      }
+
+      match /log/{id} {
+        allow read, delete: if isAdmin();
+        allow create: if isAdmin() || (active() && request.resource.data.uid == request.auth.uid
+          && request.resource.data.keys().hasOnly(['id', 't', 'by', 'text', 'uid'])
+          && request.resource.data.text is string && request.resource.data.text.size() < 1000);
+      }
+
+      match /meta/settings { allow read: if isAdmin() || active(); allow write: if isAdmin(); }
+      match /meta/private  { allow read: if canRecord(); allow write: if isAdmin(); }
+      // Fund totals only, so members can see the balance without seeing other people's payments.
+      match /meta/fund     { allow read: if isAdmin() || active(); allow write: if canRecord(); }
+      match /meta/counter  {
+        allow read: if canRecord();
+        allow write: if isAdmin();
+        allow create: if canRecord();
+        allow update: if canRecord() && request.resource.data.next == resource.data.next + 1;
+      }
+    }
+
+    // Anything not matched above is denied.
+  }
+}

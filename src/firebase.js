@@ -1,0 +1,148 @@
+// Firebase layer for the EREPAW Welfare System. Bundled to public/firebase.js (npm run build).
+// The web config below is public by design: access is controlled by firestore.rules.
+import { initializeApp, deleteApp } from 'firebase/app';
+import { getAnalytics, isSupported } from 'firebase/analytics';
+import {
+  getAuth, connectAuthEmulator, inMemoryPersistence, browserLocalPersistence, browserSessionPersistence,
+  setPersistence, onAuthStateChanged, signInWithEmailAndPassword, signOut, createUserWithEmailAndPassword,
+  sendPasswordResetEmail, sendEmailVerification, updatePassword, reauthenticateWithCredential, EmailAuthProvider
+} from 'firebase/auth';
+import {
+  getFirestore, connectFirestoreEmulator, doc, collection, query, where, orderBy, limit,
+  getDoc, onSnapshot, writeBatch, runTransaction
+} from 'firebase/firestore';
+
+const live = {
+  apiKey: 'AIzaSyAxnEkCR6sxFmhUmImmNO5N4LIDO-otsmw',
+  authDomain: 'makita-935e3.firebaseapp.com',
+  projectId: 'makita-935e3',
+  storageBucket: 'makita-935e3.firebasestorage.app',
+  messagingSenderId: '304905906244',
+  appId: '1:304905906244:web:94854ddf25781796ea3411',
+  measurementId: 'G-9N9P0KH82P'
+};
+// Local testing only: http://localhost:PORT/?emulator uses the Firebase emulators.
+const EMU = ['localhost', '127.0.0.1'].includes(location.hostname) && location.search.includes('emulator');
+const config = EMU ? { apiKey: 'demo', projectId: 'demo-erepaw' } : live;
+
+const app = initializeApp(config);
+const auth = getAuth(app);
+const db = getFirestore(app);
+if (EMU) {
+  connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+  connectFirestoreEmulator(db, '127.0.0.1', 8080);
+} else {
+  isSupported().then(ok => ok && getAnalytics(app)).catch(() => {});
+}
+
+// All data lives under erepaw/main so it never mixes with other apps in the project.
+const ROOT = 'erepaw/main/';
+const ref = path => doc(db, ROOT + path);
+const col = name => collection(db, ROOT + name);
+
+// Username accounts sign in with a hidden address that can never receive mail (.invalid is reserved).
+const HIDDEN = '@erepaw.invalid';
+const isHidden = email => String(email || '').endsWith(HIDDEN);
+
+const pending = new Set();
+const track = p => { pending.add(p); const done = () => pending.delete(p); p.then(done, done); return p; };
+
+window.FB = {
+  isHidden,
+  onUser: cb => onAuthStateChanged(auth, cb),
+
+  async login(id, password, keep) {
+    let email = id;
+    if (!id.includes('@')) {
+      const s = await getDoc(ref('usernames/' + id));
+      if (!s.exists()) { const e = new Error('Unknown username'); e.code = 'auth/invalid-credential'; throw e; }
+      email = s.data().email;
+    }
+    await setPersistence(auth, keep ? browserLocalPersistence : browserSessionPersistence);
+    return (await signInWithEmailAndPassword(auth, email, password)).user;
+  },
+  async logout() {
+    await Promise.race([Promise.allSettled([...pending]), new Promise(r => setTimeout(r, 3000))]);
+    await signOut(auth);
+  },
+  sendReset: email => sendPasswordResetEmail(auth, email),
+  sendVerify: () => sendEmailVerification(auth.currentUser),
+  setPassword: p => updatePassword(auth.currentUser, p),
+  async changePassword(current, next) {
+    const u = auth.currentUser;
+    await reauthenticateWithCredential(u, EmailAuthProvider.credential(u.email, current));
+    await updatePassword(u, next);
+  },
+  // Creates a sign-in for someone else, on a second app instance so the current user stays signed in.
+  async createLogin(password) {
+    const second = initializeApp(config, 'new-login-' + Date.now());
+    try {
+      const a = getAuth(second);
+      if (EMU) connectAuthEmulator(a, 'http://127.0.0.1:9099', { disableWarnings: true });
+      await setPersistence(a, inMemoryPersistence);
+      const id = [...crypto.getRandomValues(new Uint8Array(12))].map(x => x.toString(16).padStart(2, '0')).join('');
+      const { user } = await createUserWithEmailAndPassword(a, 'u-' + id + HIDDEN, password);
+      return { uid: user.uid, loginEmail: user.email };
+    } finally { await deleteApp(second); }
+  },
+
+  async profile(uid) { const s = await getDoc(ref('logins/' + uid)); return s.exists() ? s.data() : null; },
+  // First sign-in of the owner. The rules only allow this for the verified admin address.
+  async bootstrapAdmin(user, settings) {
+    const [u, s] = await Promise.all([getDoc(ref('users/admin')), getDoc(ref('meta/settings'))]);
+    const b = writeBatch(db);
+    b.set(ref('users/admin'), {
+      name: 'System Administrator', username: 'admin', phone: '', office: '', title: 'Administrator', contributes: false,
+      joined: settings.startMonth, ...(u.exists() ? u.data() : {}),
+      id: 'admin', role: 'admin', active: true, defaultPw: false, uid: user.uid, loginEmail: user.email
+    });
+    b.set(ref('logins/' + user.uid), { memberId: 'admin', role: 'admin', treasurer: false, active: true });
+    if (!s.exists()) b.set(ref('meta/settings'), settings);
+    await b.commit();
+  },
+
+  // Live data, limited to what the role may read. Resolves once every part has loaded from the server.
+  listen(uid, p, onData, onError) {
+    const staff = p.role !== 'member', admin = p.role === 'admin', rec = admin || p.treasurer, stops = [];
+    const one = path => ['doc', path, ref(path)], many = (name, q = col(name)) => ['col', name, q];
+    const parts = [one('logins/' + uid), one('meta/settings'), one('meta/fund'), many('announcements')];
+    if (staff) parts.push(many('users'), many('payments'), many('expenses'));
+    else parts.push(['self', 'users', ref('users/' + p.memberId)], many('payments', query(col('payments'), where('userId', '==', p.memberId))));
+    if (rec) parts.push(one('meta/private'), one('meta/counter'));
+    if (admin) parts.push(many('log', query(col('log'), orderBy('t', 'desc'), limit(300))));
+    const ready = Promise.all(parts.map(([kind, name, target]) => new Promise((res, rej) => {
+      stops.push(onSnapshot(target, { includeMetadataChanges: true }, s => {
+        const data = kind === 'col' ? s.docs.map(d => d.data()) : kind === 'self' ? (s.exists() ? [s.data()] : []) : (s.exists() ? s.data() : null);
+        onData(name.startsWith('logins/') ? 'login' : name, data, s.metadata.hasPendingWrites);
+        if (!s.metadata.fromCache) res();
+      }, e => { rej(e); onError(e); }));
+    })));
+    return { ready, stop: () => stops.forEach(f => f()) };
+  },
+
+  // writes: [path, data] to set, [path, null] to delete
+  commit(writes) {
+    const jobs = [];
+    for (let i = 0; i < writes.length; i += 400) {
+      const b = writeBatch(db);
+      writes.slice(i, i + 400).forEach(([path, data]) => data === null ? b.delete(ref(path)) : b.set(ref(path), data));
+      jobs.push(b.commit());
+    }
+    return track(Promise.all(jobs));
+  },
+
+  // Receipt number and payments are saved together, so two people recording at once
+  // can neither share a receipt number nor record the same month twice.
+  pay(rows, start) {
+    return track(runTransaction(db, async t => {
+      const c = await t.get(ref('meta/counter'));
+      const found = await Promise.all(rows.map(r => t.get(ref('payments/' + r.id))));
+      if (found.some(s => s.exists())) throw new Error('One of these months has just been recorded by someone else. Please check and try again.');
+      const next = (c.exists() ? c.data().next : start) + 1, receipt = 'ERP-' + next;
+      const out = rows.map(r => ({ ...r, receipt }));
+      out.forEach(r => t.set(ref('payments/' + r.id), r));
+      t.set(ref('meta/counter'), { next });
+      return out;
+    }));
+  }
+};
