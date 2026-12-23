@@ -25,11 +25,14 @@ Publishing replaces the project's current rules. If another app uses this projec
 
 Hidden until `PAY_SERVER` in `public/index.html` is set. Members cannot write payments, so the payment server must save them itself with the Firebase Admin SDK.
 
+## Deploying
+
+Cloudflare Pages publishes the `public` folder on every push to `main`. There is no build step on Cloudflare, so commit `public/firebase.js` after rebuilding it.
+
 ## Commands
 
 ```bash
 npm install
 npm run build    # after changing src/firebase.js
 npm test         # rules tests, needs Java 21 or newer
-npm run deploy   # needs a Cloudflare login
 ```
