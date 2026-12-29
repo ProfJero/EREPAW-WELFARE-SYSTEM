@@ -36,24 +36,33 @@ function store(env) {
     if (e) { const x = new Error(`Firestore ${path}: ${e.status} ${e.message}`); x.code = e.status; throw x; }
     return j;
   }
-  const getMany = async (paths, transaction) => {
-    const out = {}, r = await call('batchGet', { documents: paths.map(p => root + p), ...(transaction ? { transaction } : {}) });
-    r.forEach(x => { const n = x.found?.name || x.missing; if (n) out[n.slice(root.length)] = x.found ? undo(x.found.fields) : null; });
+  // `seen` (inside transact) remembers when each document last changed.
+  const getMany = async (paths, seen) => {
+    const out = {}, r = await call('batchGet', { documents: paths.map(p => root + p) });
+    r.forEach(x => { const n = (x.found?.name || x.missing)?.slice(root.length); if (n) { out[n] = x.found ? undo(x.found.fields) : null; seen?.set(n, x.found ? { updateTime: x.found.updateTime } : { exists: false }); } });
     return paths.map(p => out[p]);
   };
-  const query = async (collection, where, transaction, limit) => {
+  const query = async (collection, where, limit) => {
     const list = Object.entries(where).map(([k, v]) => ({ fieldFilter: { field: { fieldPath: k }, op: 'EQUAL', value: enc(v) } }));
     const r = await fetch(`${host}/v1/${root.slice(0, -1)}:runQuery`, { method: 'POST', headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ structuredQuery: { from: [{ collectionId: collection }], where: list.length > 1 ? { compositeFilter: { op: 'AND', filters: list } } : list[0], ...(limit ? { limit } : {}) }, ...(transaction ? { transaction } : {}) }) });
+      body: JSON.stringify({ structuredQuery: { from: [{ collectionId: collection }], where: list.length > 1 ? { compositeFilter: { op: 'AND', filters: list } } : list[0], ...(limit ? { limit } : {}) } }) });
     const j = await r.json(); if (!r.ok || j[0]?.error) throw new Error('Firestore query: ' + JSON.stringify(j).slice(0, 300));
     return j.filter(x => x.document).map(x => undo(x.document.fields));
   };
-  const commit = (writes, transaction) => call('commit', { ...(transaction ? { transaction } : {}), writes: writes.map(([p, data, only]) => ({ update: { name: root + p, fields: fields(data) }, ...(only ? { updateMask: { fieldPaths: Object.keys(data) } } : {}) })) });
+  const commit = (writes, seen) => call('commit', { writes: writes.map(([p, data, only]) => ({ update: { name: root + p, fields: fields(data) }, ...(only ? { updateMask: { fieldPaths: Object.keys(data) } } : {}),
+    ...(seen?.has(p) ? { currentDocument: seen.get(p) } : seen && p.startsWith('payments/') ? { currentDocument: { exists: false } } : {}) })) });
+  // All or nothing, and only if nothing that was read has changed since. Real Firestore refuses beginTransaction for
+  // ordinary logins like the server's (the emulator allows it), so this works the way Google's web library does.
   async function transact(fn) {
     for (let i = 0; ; i++) {
-      const { transaction } = await call('beginTransaction', {});
-      try { const { writes, result } = await fn(transaction); await commit(writes, transaction); return result; }
-      catch (e) { if (e.code !== 'ABORTED' || i > 4) throw e; await new Promise(r => setTimeout(r, 100 * 2 ** i + Math.random() * 100)); }
+      const seen = new Map();
+      try { const { writes, result } = await fn(seen); if (writes.length) await commit(writes, seen); return result; }
+      catch (e) {
+        // Losing a race can also show up as a refusal, because the rules see the newer data first.
+        const lost = async () => { const now = new Map(); await getMany([...seen.keys()], now); return [...seen].some(([k, v]) => v.updateTime !== now.get(k)?.updateTime); };
+        if (i > 9 || !(['ABORTED', 'FAILED_PRECONDITION', 'ALREADY_EXISTS', 'NOT_FOUND'].includes(e.code) || (e.code === 'PERMISSION_DENIED' && seen.size && await lost()))) throw e;
+        await new Promise(r => setTimeout(r, 80 * 2 ** Math.min(i, 4) + Math.random() * 150));
+      }
     }
   }
   async function identify(idToken) {
@@ -103,7 +112,7 @@ async function settle(env, fs, ref, tx) {
       return { writes: [['payOrders/' + ref, { ...order, status: 'mismatch' }], ['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: 'high', uid: 'server', text: `Paystack ${ref}: ${tx.currency} ${tx.amount / 100} received but GHS ${order.amount} expected. Nothing was recorded` }]], result: { ...order, status: 'mismatch' } };
     }
     const [counter, fund, u] = await fs.getMany(['meta/counter', 'meta/fund', 'users/' + order.memberId], t);
-    const old = await fs.query('payments', { userId: order.memberId }, t);
+    const old = await fs.query('payments', { userId: order.memberId });
     if (!u) { // deleted before the money arrived
       const o = { ...order, status: 'mismatch' }, id = 'pay-' + ref;
       return { writes: [['payOrders/' + ref, o], ['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: 'high', uid: 'server', text: `Refund due: GHS ${order.amount} from Paystack ${ref} arrived for ${order.name}, whose account was deleted` }]], result: o };
@@ -153,7 +162,7 @@ async function pay(req, env, fs, path) {
   if (path === 'pay/sweep') { // finish payments whose owner closed the app before the answer came
     // 'test' orders come from the first version, which did not record test payments.
     const mine = me.recorder ? {} : { memberId: me.id }, open = env.PAYSTACK_SECRET_KEY.startsWith('sk_test') ? ['pending', 'test'] : ['pending'];
-    const list = (await Promise.all(open.map(status => fs.query('payOrders', { status, ...mine }, null, 15)))).flat(); let done = 0;
+    const list = (await Promise.all(open.map(status => fs.query('payOrders', { status, ...mine }, 15)))).flat(); let done = 0;
     for (const o of list) try { if ((await check(env, fs, o)).status === 'paid') done++; } catch (e) { console.error(e.message); }
     return json({ done });
   }

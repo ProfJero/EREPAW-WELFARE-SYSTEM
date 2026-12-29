@@ -8,6 +8,9 @@ import { AP, FP, P, who, d, c, no, makeServer } from './helpers.mjs';
 import { fakes } from './fakes.mjs';
 import { handle, totp } from '../server/api.js';
 
+// Real Firestore refuses these for ordinary logins; the emulator does not, so refuse them here.
+const realFetch = globalThis.fetch;
+globalThis.fetch = (u, o) => /:beginTransaction/.test(String(u)) || (/firestore|:8080|:batchGet|:runQuery|:commit/.test(String(u)) && /"(newT|t)ransaction":/.test(String(o?.body || ''))) ? Promise.resolve(Response.json({ error: { code: 403, status: 'PERMISSION_DENIED', message: 'Missing or insufficient permissions.' } }, { status: 403 })) : realFetch(u, o);
 const KEY = 'sk_live_fake', F = fakes(5190, KEY);
 const env = { SERVER_EMAIL: 'server@erepaw.invalid', SERVER_PASSWORD: 'Passw0rd!', FB_PROJECT: P, FB_KEY: 'demo', FIRESTORE_URL: `http://127.0.0.1:${FP}`, AUTH_URL: `http://127.0.0.1:${AP}/identitytoolkit.googleapis.com`,
   PAYSTACK_SECRET_KEY: KEY, PAYSTACK_URL: 'http://127.0.0.1:5190', CLOUDINARY_CLOUD_NAME: 'c', CLOUDINARY_API_KEY: 'k', CLOUDINARY_API_SECRET: 's', CLOUDINARY_URL_BASE: 'http://127.0.0.1:5190', CLOUDINARY_VIEW: 'http://127.0.0.1:5190/view/' };
@@ -65,6 +68,13 @@ test('test keys: payment is saved, marked as a test, and earlier test orders are
     await setDoc(d(await serverUser(), 'payOrders/' + q.reference), ord);
     assert.equal((await call(a, 'pay/sweep', {}, o)).done, 1); assert.ok((await paid('sa1')).some(p => p.month === M('08') && p.test));
   } finally { T.close(); }
+});
+test('different members paying at the same moment each get their own receipt', async () => {
+  const [x, y] = await Promise.all([buy(a, 'sa1', [M('10'), M('11')]), buy(treas, 'st1', [M('10')])]); const f0 = (await getDoc(d(owner, 'meta/fund'))).data().col, n0 = (await getDoc(d(owner, 'meta/counter'))).data().next;
+  for (const r of [x, y]) F.tx[r.reference].status = 'success';
+  const rs = await Promise.all([x, x, y, y].map((r, i) => i % 2 ? webhook(...hook(r.reference)) : call(r === x ? a : treas, 'pay/status?ref=' + r.reference)));
+  assert.notEqual(rs[0].receipt, rs[2].receipt); assert.deepEqual([rs[1], rs[3]], [200, 200]);
+  assert.equal((await getDoc(d(owner, 'meta/fund'))).data().col, f0 + 150); assert.equal((await getDoc(d(owner, 'meta/counter'))).data().next, n0 + 2);
 });
 test('sweep by the treasurer, and a month already paid in cash', async () => {
   const k = await buy(treas, 'sb1', [M('02'), M('03')]); assert.equal(k.status, 'open');
