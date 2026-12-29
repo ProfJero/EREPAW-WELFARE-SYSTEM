@@ -40,7 +40,7 @@ test('config shows what is set up, never the keys', async () => {
 test('payment: price set by the server, saved once however often it is reported', async () => {
   assert.equal((await buy(null, 'sa1', [M('01')])).s, 401); assert.equal((await buy(a, 'sb1', [M('01')])).s, 403);
   assert.equal((await buy(a, 'sa1', [`${Y + 3}-01`])).s, 400); assert.equal((await buy(a, 'sa1', [])).s, 400);
-  const r = await buy(a, 'sa1', [M('01'), M('02')]); assert.equal(r.status, 'open'); assert.ok(r.access); assert.equal(r.amount, 100); assert.equal(F.tx[r.reference].amount, 10000); assert.match(F.tx[r.reference].email, /^[\w-]+@erepaw\.pages\.dev$/);
+  const r = await buy(a, 'sa1', [M('01'), M('02')]); assert.equal(r.status, 'open'); assert.ok(r.access); assert.equal(F.tx[r.reference].amount, 10200, 'GHS 1 is added per month at Paystack only'); assert.match(F.tx[r.reference].email, /^[\w-]+@erepaw\.pages\.dev$/);
   F.tx[r.reference].status = 'ongoing'; assert.equal((await buy(a, 'sa1', [M('03')])).s, 409, 'never two at once');
   assert.equal((await call(a, 'pay/status?ref=' + r.reference)).status, 'ongoing'); assert.equal((await call(b, 'pay/status?ref=' + r.reference)).s, 404); assert.equal((await paid('sa1')).length, 0);
   F.tx[r.reference].status = 'success'; const [raw, sig] = hook(r.reference);
@@ -63,7 +63,7 @@ test('test keys: payment is saved, marked as a test, and earlier test orders are
     const r = await call(a, 'pay', { memberId: 'sa1', months: [M('07')] }, o); T.tx[r.reference].status = 'success';
     const s = await call(a, 'pay/status?ref=' + r.reference, null, o); assert.equal(s.test, true); assert.ok(s.receipt);
     const x = (await paid('sa1')).find(p => p.month === M('07')); assert.equal(x.test, true); assert.match(x.method, /^Paystack TEST/);
-    const q = await call(a, 'pay', { memberId: 'sa1', months: [M('08')] }, o); T.tx[q.reference].status = 'success';
+    const q = await call(a, 'pay', { memberId: 'sa1', months: [M('08')] }, o); Object.assign(T.tx[q.reference], { status: 'success', amount: 5000 });
     const ord = { ref: q.reference, memberId: 'sa1', name: 'N', months: [M('08')], each: 50, amount: 50, pesewas: 5000, provider: 'mtn', by: 'sa1', status: 'test', t: new Date().toISOString() };
     await setDoc(d(await serverUser(), 'payOrders/' + q.reference), ord);
     assert.equal((await call(a, 'pay/sweep', {}, o)).done, 1); assert.ok((await paid('sa1')).some(p => p.month === M('08') && p.test));
@@ -81,7 +81,7 @@ test('sweep by the treasurer, and a month already paid in cash', async () => {
   await setDoc(d(owner, 'payments/sb1_' + M('02')), { id: 'sb1_' + M('02'), userId: 'sb1', month: M('02'), amount: 50, void: false });
   F.tx[k.reference].status = 'success'; assert.equal((await call(b, 'pay/sweep', {})).done, 1);
   const p = await paid('sb1'); assert.equal(p.length, 2); const s = (await call(b, 'pay/status?ref=' + k.reference)); assert.deepEqual(s.twice, [M('02')]);
-  assert.match((await getDoc(d(owner, 'sec/pay-' + k.reference))).data().text, /Refund due/);
+  assert.match((await getDoc(d(owner, 'sec/pay-' + k.reference))).data().text, /Refund due.*GHS 51\)/);
 });
 test('two-step sign-in is enforced by the server and the rules', async () => {
   const secret = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567', now = () => Math.floor(Date.now() / 30000);

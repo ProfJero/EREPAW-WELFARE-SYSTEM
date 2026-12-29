@@ -46,6 +46,7 @@ const col = name => collection(db, ROOT + name);
 const HIDDEN = '@erepaw.invalid';
 const isHidden = email => String(email || '').endsWith(HIDDEN);
 
+const recent = (n, max) => query(col(n), orderBy('t', 'desc'), limit(max));
 const pending = new Set();
 const track = p => { pending.add(p); const done = () => pending.delete(p); p.then(done, done); return p; };
 
@@ -121,16 +122,16 @@ window.FB = {
   // Live data, limited to what the role may read. Resolves once every part has loaded from the server.
   listen(uid, p, onData, onError) {
     closed.clear();
-    const staff = p.role !== 'member', admin = p.role === 'admin', rec = admin || p.treasurer, stops = [];
+    const staff = p.role !== 'member', admin = p.role === 'admin', rec = admin || p.treasurer, stops = new Map();
     const one = path => ['doc', path, ref(path)], many = (name, q = col(name)) => ['col', name, q];
     const parts = [one('logins/' + uid), one('meta/settings'), one('meta/fund'), one('meta/contact'), many('announcements')];
     if (staff) parts.push(many('users'), many('payments'), many('expenses'), many('requests'));
     else parts.push(['self', 'users', ref('users/' + p.memberId)], ...['payments', 'requests'].map(n => many(n, query(col(n), where('userId', '==', p.memberId)))));
     if (rec) parts.push(one('meta/private'), one('meta/counter'));
-    if (admin) parts.push(one('meta/admin'), many('inc'), ...['log', 'sec'].map(n => many(n, query(col(n), orderBy('t', 'desc'), limit(500)))));
-    let opened = false;
-    const ready = Promise.all(parts.map(([kind, name, target]) => new Promise((res, rej) => {
-      stops.push(onSnapshot(target, { includeMetadataChanges: true }, s => {
+    if (admin) parts.push(one('meta/admin'), many('inc'), ...['log', 'sec'].map(n => many(n, recent(n, 60))));
+    let opened = false, full = false;
+    const open = ([kind, name, target]) => new Promise((res, rej) => {
+      stops.get(name)?.(); stops.set(name, onSnapshot(target, { includeMetadataChanges: true }, s => {
         const data = kind === 'col' ? s.docs.map(d => d.data()) : kind === 'self' ? (s.exists() ? [s.data()] : []) : (s.exists() ? s.data() : null);
         onData(name.startsWith('logins/') ? 'login' : name, data, s.metadata.hasPendingWrites);
         if (!s.metadata.fromCache) res();
@@ -138,8 +139,14 @@ window.FB = {
         if (e.code === 'permission-denied' && NEWER.includes(name) && !opened) { NEWER.forEach(n => closed.add(n)); return res(); /* they are published together */ }
         rej(e); onError(e);
       }));
-    }))).then(() => { opened = true; });
-    return { ready, stop: () => stops.forEach(f => f()) };
+    });
+    const ready = Promise.all(parts.map(open)).then(() => { opened = true; });
+    // The free plan counts every document read, so older log entries load only when a page needs them.
+    const history = () => {
+      if (!admin || full || closed.has('sec')) return Promise.resolve();
+      full = true; return Promise.all(['log', 'sec'].map(n => open(['col', n, recent(n, 500)]))).catch(() => {});
+    };
+    return { ready, history, stop: () => { full = true; stops.forEach(f => f()); } };
   },
 
   // Deletes entries older than a moment, including those not loaded on this page.

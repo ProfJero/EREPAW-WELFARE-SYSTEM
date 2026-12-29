@@ -18,6 +18,7 @@ const fields = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !==
 const dec = v => 'integerValue' in v ? +v.integerValue : 'doubleValue' in v ? v.doubleValue : 'mapValue' in v ? undo(v.mapValue.fields) : 'arrayValue' in v ? (v.arrayValue.values || []).map(dec) : 'nullValue' in v ? null : Object.values(v)[0];
 const undo = (f = {}) => Object.fromEntries(Object.entries(f).map(([k, v]) => [k, dec(v)]));
 
+const FULL = 'The system has reached its free limit for today. Please try again tomorrow morning.';
 let session = null;
 function store(env) {
   const project = env.FB_PROJECT || PROJECT, host = env.FIRESTORE_URL || 'https://firestore.googleapis.com', idHost = env.AUTH_URL || 'https://identitytoolkit.googleapis.com', key = env.FB_KEY || WEB_KEY;
@@ -33,6 +34,7 @@ function store(env) {
   async function call(path, body) {
     const r = await fetch(`${host}/v1/${db}:${path}`, { method: 'POST', headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const j = await r.json(), e = j.error || j[0]?.error;
+    if (e?.status === 'RESOURCE_EXHAUSTED') throw new Fail(503, FULL);
     if (e) { const x = new Error(`Firestore ${path}: ${e.status} ${e.message}`); x.code = e.status; throw x; }
     return j;
   }
@@ -46,7 +48,7 @@ function store(env) {
     const list = Object.entries(where).map(([k, v]) => ({ fieldFilter: { field: { fieldPath: k }, op: 'EQUAL', value: enc(v) } }));
     const r = await fetch(`${host}/v1/${root.slice(0, -1)}:runQuery`, { method: 'POST', headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ structuredQuery: { from: [{ collectionId: collection }], where: list.length > 1 ? { compositeFilter: { op: 'AND', filters: list } } : list[0], ...(limit ? { limit } : {}) } }) });
-    const j = await r.json(); if (!r.ok || j[0]?.error) throw new Error('Firestore query: ' + JSON.stringify(j).slice(0, 300));
+    const j = await r.json(); if (r.status === 429) throw new Fail(503, FULL); if (!r.ok || j[0]?.error) throw new Error('Firestore query: ' + JSON.stringify(j).slice(0, 300));
     return j.filter(x => x.document).map(x => undo(x.document.fields));
   };
   const commit = (writes, seen) => call('commit', { writes: writes.map(([p, data, only]) => ({ update: { name: root + p, fields: fields(data) }, ...(only ? { updateMask: { fieldPaths: Object.keys(data) } } : {}),
@@ -99,6 +101,8 @@ async function paystack(env, path, body) {
   if (!r.ok || j.status === false) throw new Fail(502, j.data?.message || j.message || 'Paystack did not accept the request');
   return j.data;
 }
+const FEE = 1; // GHS added to each month at Paystack. It is not part of the dues, so the records and the fund never include it.
+const taken = o => o.pesewas / 100;
 /* saves a confirmed payment exactly once, however many times it is reported */
 async function settle(env, fs, ref, tx) {
   if (tx.status !== 'success' || tx.reference !== ref) return null;
@@ -109,13 +113,13 @@ async function settle(env, fs, ref, tx) {
     if (order.status === 'paid') return { writes: [], result: order };
     if (tx.currency !== 'GHS' || tx.amount !== order.pesewas) {
       const id = 'pay-' + ref;
-      return { writes: [['payOrders/' + ref, { ...order, status: 'mismatch' }], ['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: 'high', uid: 'server', text: `Paystack ${ref}: ${tx.currency} ${tx.amount / 100} received but GHS ${order.amount} expected. Nothing was recorded` }]], result: { ...order, status: 'mismatch' } };
+      return { writes: [['payOrders/' + ref, { ...order, status: 'mismatch' }], ['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: 'high', uid: 'server', text: `Paystack ${ref}: ${tx.currency} ${tx.amount / 100} received but GHS ${taken(order)} expected. Nothing was recorded` }]], result: { ...order, status: 'mismatch' } };
     }
     const [counter, fund, u] = await fs.getMany(['meta/counter', 'meta/fund', 'users/' + order.memberId], t);
     const old = await fs.query('payments', { userId: order.memberId });
     if (!u) { // deleted before the money arrived
       const o = { ...order, status: 'mismatch' }, id = 'pay-' + ref;
-      return { writes: [['payOrders/' + ref, o], ['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: 'high', uid: 'server', text: `Refund due: GHS ${order.amount} from Paystack ${ref} arrived for ${order.name}, whose account was deleted` }]], result: o };
+      return { writes: [['payOrders/' + ref, o], ['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: 'high', uid: 'server', text: `Refund due: GHS ${taken(order)} from Paystack ${ref} arrived for ${order.name}, whose account was deleted` }]], result: o };
     }
     const paid = new Set(old.filter(p => !p.void).map(p => p.month)), fresh = order.months.filter(m => !paid.has(m)), twice = order.months.filter(m => paid.has(m));
     const writes = [], next = (counter?.next ?? 1000) + (fresh.length ? 1 : 0), receipt = fresh.length ? 'ERP-' + next : '', name = u?.name || order.name;
@@ -125,7 +129,7 @@ async function settle(env, fs, ref, tx) {
     if (fresh.length) { writes.push(['meta/counter', { next }]); if (fund) writes.push(['meta/fund', { col: Math.round((fund.col + order.each * fresh.length) * 100) / 100, sp: fund.sp }]); }
     const at = new Date().toISOString();
     writes.push(['log/pay-' + ref, { id: 'pay-' + ref, t: at, by: 'Paystack', uid: 'server', text: `${receipt || 'No receipt'}: ${name} paid ${fresh.length} month(s) online${test ? ', test payment' : ''} (${ref})` }]);
-    if (twice.length && !test) writes.push(['sec/pay-' + ref, { id: 'pay-' + ref, t: at, type: 'Payment', sev: 'high', uid: 'server', text: `Refund due to ${name}: ${twice.join(', ')} already paid when Paystack ${ref} arrived (GHS ${order.each * twice.length})` }]);
+    if (twice.length && !test) writes.push(['sec/pay-' + ref, { id: 'pay-' + ref, t: at, type: 'Payment', sev: 'high', uid: 'server', text: `Refund due to ${name}: ${twice.join(', ')} already paid when Paystack ${ref} arrived (GHS ${(order.each + (order.fee || 0)) * twice.length})` }]);
     const o = { ...order, status: 'paid', receipt, twice: test ? [] : twice, paidAt: at, ...(test ? { test: true } : {}) };
     writes.push(['payOrders/' + ref, o]);
     return { writes, result: { ...o, rows } };
@@ -181,17 +185,17 @@ async function pay(req, env, fs, path) {
   const months = [...new Set((Array.isArray(b.months) ? b.months : []).map(String))].sort();
   if (!months.length || months.length > 60 || months.some(m => !/^\d{4}-(0[1-9]|1[0-2])$/.test(m) || monthIdx(m) < from || monthIdx(m) > now + 12)) throw new Fail(400, 'Choose the months to pay for');
   if (months.some(m => done.has(m))) throw new Fail(409, 'One of these months is already paid. Close this and open it again');
-  const each = Number(me.settings.amount), pesewas = Math.round(each * 100) * months.length, ref = 'erepaw-' + rand(12);
-  if (!(pesewas > 0)) throw new Fail(400, 'The monthly amount is not set');
-  const order = { ref, memberId: id, name: u.name, months, each, amount: pesewas / 100, pesewas, by: me.id, uid: me.uid, status: 'pending', t: new Date().toISOString() };
+  const each = Number(me.settings.amount), dues = Math.round(each * 100) * months.length, pesewas = dues + FEE * 100 * months.length, ref = 'erepaw-' + rand(12);
+  if (!(dues > 0)) throw new Fail(400, 'The monthly amount is not set');
+  const order = { ref, memberId: id, name: u.name, months, each, fee: FEE, amount: dues / 100, pesewas, by: me.id, uid: me.uid, status: 'pending', t: new Date().toISOString() };
   await fs.commit([['payOrders/' + ref, order]]);
   const origin = new URL(req.url).origin;
   // Paystack needs an email address. Members have none, so a placeholder on this site is used.
   const site = new URL(origin).hostname, email = `${(u.username || id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'member'}@${/\./.test(site) ? site : 'erepaw.pages.dev'}`;
   const field = (display_name, value) => ({ display_name, variable_name: display_name.toLowerCase().replace(/ /g, '_'), value });
   try {
-    const d = await paystack(env, '/transaction/initialize', { email, amount: String(pesewas), currency: 'GHS', reference: ref, callback_url: origin + '/', metadata: { memberId: id, custom_fields: [field('Member', u.name), field('Months', months.join(', '))] } });
-    return json({ status: 'open', access: d.access_code, url: d.authorization_url, reference: ref, amount: order.amount });
+    const d = await paystack(env, '/transaction/initialize', { email, amount: String(pesewas), currency: 'GHS', reference: ref, callback_url: origin + '/', metadata: { memberId: id, custom_fields: [field('Member', u.name), field('Months', months.join(', ')), field('Dues', `GHS ${dues / 100}`), field('Charge', `GHS ${FEE * months.length}`)] } });
+    return json({ status: 'open', access: d.access_code, url: d.authorization_url, reference: ref });
   } catch (e) { if (e instanceof Fail) await fs.commit([['payOrders/' + ref, { ...order, status: 'closed', message: e.message }]]); throw e; }
 }
 const cleanRef = r => { if (!/^erepaw-[0-9a-f]{24}$/.test(r || '')) throw new Fail(404, 'Payment not found'); return r; };

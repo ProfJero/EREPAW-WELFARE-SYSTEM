@@ -32,6 +32,16 @@ Members see **Pay my dues** once `PAYSTACK_SECRET_KEY` is set. `server/api.js` w
 A test key (`sk_test_…`) shows a test banner. Test payments are saved like real ones but marked TEST, so every dashboard can be checked; an admin clears them with **Remove test payments** before going live.
 If a payment arrives for a month already paid, or for the wrong amount, it appears in the Security Centre with the Paystack reference.
 
+## Staying inside Firebase's free (Spark) plan
+
+The free plan allows 50,000 document reads, 20,000 writes and 20,000 deletes a day, and the count restarts at midnight Pacific time (07:00 or 08:00 in Ghana). A full reload by staff reads every member, payment and payout once. Because of that:
+
+- Admins load the latest 60 activity and 60 security entries; up to 500 of each load only on the Logs, Security Centre and Settings pages.
+- Unfinished payments are swept at most once every 10 minutes per browser tab, and the payment window asks the server rarely, because Paystack reports the result itself.
+- If the limit is ever reached, the app says so and asks people to come back the next morning. Nothing is lost.
+
+Usage: Firebase console → Firestore Database → Usage.
+
 ## Server settings (Cloudflare Pages → `erepaw`)
 
 | Name | Use |

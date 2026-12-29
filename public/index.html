@@ -1171,8 +1171,9 @@ function save(all){
  base.forEach((v,k)=>{if(!next.has(k)&&(all||!/^(log|sec)\//.test(k)))w.push([k,null])});
  base=next;if(!w.length)return Promise.resolve();
  if(navigator.onLine===false)toast('You are offline. Keep this page open: changes are sent when you reconnect.','err');
- return FB.commit(w).catch(e=>{console.error(e);toast(e.code==='permission-denied'?'Not saved: you do not have permission to do this':'Not saved: '+e.message,'err')});
+ return FB.commit(w).catch(e=>{console.error(e);toast(e.code==='resource-exhausted'?'Not saved. '+FULL:e.code==='permission-denied'?'Not saved: you do not have permission to do this':'Not saved: '+e.message,'err')});
 }
+const FULL='The system has reached its free limit for today. Please try again tomorrow morning.';
 const recNo=p=>+String(p.receipt||'').replace(/\D/g,'')||0;
 function onData(name,data,pend){
  if(!DB)return;
@@ -1841,13 +1842,13 @@ async function openIt(user){
   if(p.active!==true)return logout('This account has been deactivated. Contact the administrator.');
   if(p.tfa&&!await window.twoStep(typed))return logout('Two-step verification failed.');
   if(!await FB.canOpen()){report('Lockdown',typed);return logout('The system is temporarily locked. Contact the administrator.')}
-  DB=emptyDB();login=p;feed?.stop();feed=FB.listen(user.uid,p,onData,e=>{console.error(e);if(ready)logout('Your access was changed or your session ended. Please sign in again.')});
+  DB=emptyDB();login=p;feed?.stop();feed=FB.listen(user.uid,p,onData,e=>{console.error(e);if(e.code==='resource-exhausted')toast(FULL,'err');else if(ready)logout('Your access was changed or your session ended. Please sign in again.')});
   await feed.ready;
   if(!DB)return;ME=uById(p.memberId);if(!ME)return logout('This account is no longer available. Contact the administrator.');
   base=toDocs();ready=true;last=Date.now();store.set('erepaw_card',JSON.stringify({amount:DB.settings.amount,startMonth:DB.settings.startMonth}));store.set(LAST,String(last));state.page=defaultPage();
   if(fresh){fresh=false;logAct('Signed in ('+ME.role+')');save();render();welcome(ME)}else render();
   if(isAdmin()&&FB.oldRules())toast('Some new features are off until the updated security rules are published in Firebase.','err');
-  syncFund();cfgReady.then(()=>{if(CFG.pay&&ME){window.payReturn();post('pay/sweep',{}).catch(()=>{})}});
+  syncFund();cfgReady.then(()=>{if(CFG.pay&&ME){window.payReturn();/* not on every refresh: the free Firebase plan counts reads */const k='erepaw_sweep_'+ME.id;let t=0;try{t=+sessionStorage.getItem(k)||0}catch(e){}if(Date.now()-t>6e5||store.get('erepaw_pay')?.length>2){try{sessionStorage.setItem(k,Date.now())}catch(e){}post('pay/sweep',{}).catch(()=>{})}}});
  }catch(e){console.error(e);logout(e.code==='unavailable'?'No internet connection. Check your network and try again.':'Could not load your records: '+e.message)}
 }
 (function boot(){
@@ -1966,12 +1967,12 @@ async function start(id){
 function amountStep(){
  const u=uById(P.userId),owed=stats(u).unpaid,all=payable(u);
  if(!P.months)P.months=owed.length?all.filter(k=>owed.includes(k)):all.slice(0,1);
- screen('Pay dues',`${testNote()}${u.id===ME.id?'':`<p>Paying for <b>${esc(u.name)}</b></p>`}<h3>Which months are you paying for?</h3><p class="muted">${money(DB.settings.amount)} per month. Tap to select one or more.</p><div class="mpick">${all.map(k=>`<label><input type="checkbox" value="${k}" ${P.months.includes(k)?'checked':''}><b>${mlabel(k)}</b><small>${!owed.includes(k)?'Ahead':k===curKey?'Due now':'Owed'}</small></label>`).join('')}</div>`,'<div class="pamt" style="margin-bottom:10px"><span id="pCov"></span><b id="pSum"></b></div>'+btn('send','Pay'));
+ screen('Pay dues',`${testNote()}${u.id===ME.id?'':`<p>Paying for <b>${esc(u.name)}</b></p>`}<h3>Which months are you paying for?</h3><p class="muted">${money(DB.settings.amount)} per month. Tap to select one or more.</p><div class="mpick">${all.map(k=>`<label><input type="checkbox" value="${k}" ${P.months.includes(k)?'checked':''}><b>${mlabel(k)}</b><small>${!owed.includes(k)?'Ahead':k===curKey?'Due now':'Owed'}</small></label>`).join('')}</div>`,'<div class="pamt" style="margin-bottom:10px"><span id="pCov"></span><b id="pSum"></b></div>'+btn('send','Continue to payment'));
  cover();
 }
 function cover(){
  P.months=[...document.querySelectorAll('.mpick input:checked')].map(i=>i.value);
- const n=P.months.length;$('#pCov').textContent=n+(n===1?' month':' months');$('#pSum').textContent=total();$('.pay [data-x=send]').textContent=n?'Pay '+total():'Choose a month';
+ const n=P.months.length;$('#pCov').textContent=n+(n===1?' month':' months');$('#pSum').textContent=total();$('.pay [data-x=send]').textContent=n?'Continue to payment':'Choose a month';
 }
 /* unfinished payments are remembered on this device; the server also finishes them at the next sign-in */
 const pend=()=>{try{return JSON.parse(store.get('erepaw_pay'))||[]}catch(e){return[]}},put=l=>store.set('erepaw_pay',JSON.stringify(l));
@@ -1989,19 +1990,19 @@ function checkout(r){
  P.reference=ref;keep();
  screen('Secure payment','','');
  const d=box();d.classList.add('framed');
- d.firstElementChild.innerHTML=`<header class="phead"><img src="${LOGO}" alt=""><div><b>${esc(DB.settings.name)}</b><small>${esc(u.name)} · ${n===1?mlabel(P.months[0]):n+' months'}</small></div><strong>${money(r.amount)}</strong><button type="button" data-x="cancel" aria-label="Close payment">✕</button></header>${testNote()}<div class="pframe"><i class="pspin"></i><p role="status">Opening secure payment…</p><div class="pslow" hidden><p>This is taking longer than usual.</p><a class="btn" href="${esc(r.url)}">Open the Paystack page instead</a></div></div><footer class="psafe">${ic('lock')} Secured by Paystack</footer>`;
+ d.firstElementChild.innerHTML=`<header class="phead"><img src="${LOGO}" alt=""><div><b>${esc(DB.settings.name)}</b><small>${esc(u.name)} · ${n===1?mlabel(P.months[0]):n+' months'}</small></div><button type="button" data-x="cancel" aria-label="Close payment">✕</button></header>${testNote()}<div class="pframe"><i class="pspin"></i><p role="status">Opening secure payment…</p><div class="pslow" hidden><p>This is taking longer than usual.</p><a class="btn" href="${esc(r.url)}">Open the Paystack page instead</a></div></div><footer class="psafe">${ic('lock')} Secured by Paystack</footer>`;
  document.documentElement.classList.add('paying');place();
  slowT=setTimeout(()=>{if(here())$('.pay .pslow').hidden=false},12000);
  const slow=m=>{if(!here())return;stop();const f=$('.pay .pframe');f.querySelector('.pspin').hidden=true;f.querySelector('[role=status]').textContent=m;f.querySelector('.pslow').hidden=false;f.querySelector('.pslow p').hidden=true};
  pop=new PaystackPop();
  pop.resumeTransaction(r.access,{onLoad(){clearTimeout(slowT);place()},onSuccess(){if(here())confirming(ref)},onCancel(){if(here())left(ref)},onError(e){slow('Paystack could not open here: '+(e?.message||'unknown problem'))}});
  /* also ask the server, in case the frame never reports back */
- const watch=async()=>{if(!here()||!pop)return;if(!document.hidden){const x=await status(ref).catch(()=>null);if(here()&&pop&&x&&(x.status==='success'))return confirming(ref,x)}watchT=setTimeout(watch,8000)};watchT=setTimeout(watch,10000);
+ const watch=async()=>{if(!here()||!pop)return;if(!document.hidden){const x=await status(ref).catch(()=>null);if(here()&&pop&&x&&(x.status==='success'))return confirming(ref,x)}watchT=setTimeout(watch,30000)};watchT=setTimeout(watch,25000);
 }
 /* Paystack says it is paid: wait for the server to confirm it and save the receipt */
 async function confirming(ref,known){
  stop();screen('Confirming payment','<div class="pwait"><i class="pspin"></i><h3>Confirming your payment…</h3><p class="muted">Please keep this window open. Your receipt will appear in a moment.</p></div>','');
- for(let i=0;i<30&&P?.reference===ref&&box();i++){const r=known||await status(ref).catch(()=>null);known=null;if(P?.reference!==ref)return;if(r&&['success','failed'].includes(r.status))return settle(r);await new Promise(x=>setTimeout(x,2000))}
+ for(let i=0;i<14&&P?.reference===ref&&box();i++){const r=known||await status(ref).catch(()=>null);known=null;if(P?.reference!==ref)return;if(r&&['success','failed'].includes(r.status))return settle(r);await new Promise(x=>setTimeout(x,1500+i*500))}
  if(P?.reference===ref&&box())screen('Still confirming',`<p>Paystack has not confirmed this payment yet. It will be added to your records by itself as soon as it does, so <b>please do not pay again</b>.</p><p class="muted">Reference: ${esc(ref)}</p>`,btn('close','Done'));
 }
 /* the window was closed: it may still have been paid */
@@ -2049,7 +2050,7 @@ function hooks(){
 const tests=()=>isAdmin()?DB.payments.filter(p=>p.test):[];
 window.testCard=()=>{const l=tests();return l.length?`<div class="testbar"><div><b>${l.length} test payment${l.length>1?'s':''} in your records</b><span>${money(sum(l.filter(p=>!p.void),p=>p.amount))} that is not real money. Remove before you start using the live key.</span></div><button type="button" class="btn" data-act="clearTests">Remove test payments</button></div>`:''};
 actions.clearTests=()=>{if(!isAdmin())return denied();const l=tests();if(!l.length)return;confirmBox('Remove test payments?',`This deletes ${l.length} test payment(s). Those months become unpaid again and the fund totals go down. Real payments are not touched.`,()=>{const n=l.length;DB.payments=DB.payments.filter(p=>!p.test);logAct(`Removed ${n} test payment(s)`);save();render();toast('Test payments removed','ok')},'Remove')};
-const r0=render;render=function(){r0.apply(this,arguments);if(ME&&['dashboard','payments','settings'].includes(state.page))$('#main')?.insertAdjacentHTML('afterbegin',testCard());hooks()};
+const r0=render;render=function(){r0.apply(this,arguments);if(ME&&ready&&['logs','security','settings'].includes(state.page))feed?.history();if(ME&&['dashboard','payments','settings'].includes(state.page))$('#main')?.insertAdjacentHTML('afterbegin',testCard());hooks()};
 const p0=payModal;payModal=function(){p0.apply(this,arguments);if(CFG.pay)$('#payForm .mb')?.insertAdjacentHTML('afterbegin','<button type="button" class="btn primary" style="width:100%;justify-content:center;margin-bottom:12px" data-pay>Collect with Paystack (mobile money or card)</button>')};
 hooks();
 })();
