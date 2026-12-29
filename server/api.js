@@ -1,0 +1,283 @@
+// Server side of EREPAW, run by Cloudflare Pages Functions at /api/*.
+// Holds the secrets the browser must never see: Paystack, Cloudinary and the server's own Firebase login.
+// Secrets: SERVER_EMAIL, SERVER_PASSWORD (set), PAYSTACK_SECRET_KEY, CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET.
+const PROJECT = 'makita-935e3', WEB_KEY = 'AIzaSyAxnEkCR6sxFmhUmImmNO5N4LIDO-otsmw';
+const NETS = { mtn: 'MTN Mobile Money', vod: 'Telecel Cash', atl: 'AT Money', card: 'Card or bank' };
+const json = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
+const te = new TextEncoder();
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+const rand = n => hex(crypto.getRandomValues(new Uint8Array(n)));
+const same = (a, b) => { if (a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; };
+
+/* ===== Firestore over REST, signed in as the server's own limited login (see isServer in firestore.rules) ===== */
+const enc = v => v === null || v === undefined ? { nullValue: null } : typeof v === 'boolean' ? { booleanValue: v } : typeof v === 'number' ? (Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v })
+  : typeof v === 'string' ? { stringValue: v } : Array.isArray(v) ? { arrayValue: { values: v.map(enc) } } : { mapValue: { fields: fields(v) } };
+const fields = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => [k, enc(v)]));
+const dec = v => 'integerValue' in v ? +v.integerValue : 'doubleValue' in v ? v.doubleValue : 'mapValue' in v ? undo(v.mapValue.fields) : 'arrayValue' in v ? (v.arrayValue.values || []).map(dec) : 'nullValue' in v ? null : Object.values(v)[0];
+const undo = (f = {}) => Object.fromEntries(Object.entries(f).map(([k, v]) => [k, dec(v)]));
+
+let session = null;
+function store(env) {
+  const project = env.FB_PROJECT || PROJECT, host = env.FIRESTORE_URL || 'https://firestore.googleapis.com', idHost = env.AUTH_URL || 'https://identitytoolkit.googleapis.com', key = env.FB_KEY || WEB_KEY;
+  const db = `projects/${project}/databases/(default)/documents`, root = db + '/erepaw/main/';
+  async function token() {
+    if (session && session.until > Date.now() && session.who === env.SERVER_EMAIL) return session.token;
+    if (!env.SERVER_PASSWORD) throw new Fail(503, 'The server is not set up yet');
+    const r = await fetch(`${idHost}/v1/accounts:signInWithPassword?key=${key}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: env.SERVER_EMAIL, password: env.SERVER_PASSWORD, returnSecureToken: true }) });
+    const j = await r.json(); if (!r.ok) throw new Error('Server login failed: ' + j.error?.message);
+    session = { token: j.idToken, who: env.SERVER_EMAIL, until: Date.now() + 50 * 60000 };
+    return session.token;
+  }
+  async function call(path, body) {
+    const r = await fetch(`${host}/v1/${db}:${path}`, { method: 'POST', headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json(), e = j.error || j[0]?.error;
+    if (e) { const x = new Error(`Firestore ${path}: ${e.status} ${e.message}`); x.code = e.status; throw x; }
+    return j;
+  }
+  const getMany = async (paths, transaction) => {
+    const out = {}, r = await call('batchGet', { documents: paths.map(p => root + p), ...(transaction ? { transaction } : {}) });
+    r.forEach(x => { const n = x.found?.name || x.missing; if (n) out[n.slice(root.length)] = x.found ? undo(x.found.fields) : null; });
+    return paths.map(p => out[p]);
+  };
+  const query = async (collection, where, transaction, limit) => {
+    const list = Object.entries(where).map(([k, v]) => ({ fieldFilter: { field: { fieldPath: k }, op: 'EQUAL', value: enc(v) } }));
+    const r = await fetch(`${host}/v1/${root.slice(0, -1)}:runQuery`, { method: 'POST', headers: { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ structuredQuery: { from: [{ collectionId: collection }], where: list.length > 1 ? { compositeFilter: { op: 'AND', filters: list } } : list[0], ...(limit ? { limit } : {}) }, ...(transaction ? { transaction } : {}) }) });
+    const j = await r.json(); if (!r.ok || j[0]?.error) throw new Error('Firestore query: ' + JSON.stringify(j).slice(0, 300));
+    return j.filter(x => x.document).map(x => undo(x.document.fields));
+  };
+  const commit = (writes, transaction) => call('commit', { ...(transaction ? { transaction } : {}), writes: writes.map(([p, data, only]) => ({ update: { name: root + p, fields: fields(data) }, ...(only ? { updateMask: { fieldPaths: Object.keys(data) } } : {}) })) });
+  async function transact(fn) {
+    for (let i = 0; ; i++) {
+      const { transaction } = await call('beginTransaction', {});
+      try { const { writes, result } = await fn(transaction); await commit(writes, transaction); return result; }
+      catch (e) { if (e.code !== 'ABORTED' || i > 4) throw e; await new Promise(r => setTimeout(r, 100 * 2 ** i + Math.random() * 100)); }
+    }
+  }
+  async function identify(idToken) {
+    const r = await fetch(`${idHost}/v1/accounts:lookup?key=${key}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ idToken }) });
+    const j = await r.json(); if (!r.ok || !j.users?.[0]) throw new Fail(401, 'Please sign in again');
+    const p = JSON.parse(atob(idToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+    return { uid: j.users[0].localId, authTime: p.auth_time };
+  }
+  return { getMany, get: async (p, t) => (await getMany([p], t))[0], query, commit, transact, identify };
+}
+
+/* the signed-in member, checked the same way as in firestore.rules */
+async function member(req, fs, { beforeCode = false } = {}) {
+  const t = (req.headers.get('Authorization') || '').replace(/^Bearer /, ''); if (!t) throw new Fail(401, 'Please sign in');
+  const { uid, authTime } = await fs.identify(t);
+  const [login, settings, mfa] = await fs.getMany(['logins/' + uid, 'meta/settings', 'mfa/' + uid]);
+  if (!login || login.active !== true) throw new Fail(403, 'This account does not have access');
+  if (settings?.lockdown && login.role !== 'admin') throw new Fail(403, 'The system is temporarily locked');
+  const verified = !login.tfa || (mfa?.s || []).includes(authTime);
+  if (!verified && !beforeCode) throw new Fail(403, 'Two-step check needed');
+  const admin = login.role === 'admin', staff = admin || login.role === 'executive';
+  return { uid, authTime, login, settings, mfa, verified, id: login.memberId, admin, staff, recorder: admin || (staff && login.treasurer === true) };
+}
+/* small per-instance limits against flooding */
+const hits = new Map();
+function limit(key, max, ms) { const now = Date.now(), l = (hits.get(key) || []).filter(t => now - t < ms); if (l.length >= max) return false; l.push(now); hits.set(key, l); if (hits.size > 5000) hits.clear(); return true; }
+
+/* ===== Paystack ===== */
+const monthIdx = k => { const [y, m] = k.split('-').map(Number); return y * 12 + m - 1; };
+const today = () => new Date().toISOString().slice(0, 10); // Ghana is on UTC all year
+async function paystack(env, path, body) {
+  const r = await fetch((env.PAYSTACK_URL || 'https://api.paystack.co') + path, { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + env.PAYSTACK_SECRET_KEY, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.status === false) throw new Fail(502, j.data?.message || j.message || 'Paystack did not accept the request');
+  return j.data;
+}
+/* saves a confirmed payment exactly once, however many times it is reported */
+async function settle(env, fs, ref, tx) {
+  if (tx.status !== 'success' || tx.reference !== ref) return null;
+  return fs.transact(async t => {
+    const order = await fs.get('payOrders/' + ref, t);
+    if (!order) return { writes: [], result: null };
+    if (order.status === 'paid' || order.status === 'test') return { writes: [], result: order };
+    if (tx.currency !== 'GHS' || tx.amount !== order.pesewas) {
+      const id = 'pay-' + ref;
+      return { writes: [['payOrders/' + ref, { ...order, status: 'mismatch' }], ['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: 'high', uid: 'server', text: `Paystack ${ref}: ${tx.currency} ${tx.amount / 100} received but GHS ${order.amount} expected. Nothing was recorded` }]], result: { ...order, status: 'mismatch' } };
+    }
+    // Test keys move no real money, so the ledger is left alone.
+    if (tx.domain === 'test') { const o = { ...order, status: 'test' }; return { writes: [['payOrders/' + ref, o]], result: o }; }
+    const [counter, fund, u] = await fs.getMany(['meta/counter', 'meta/fund', 'users/' + order.memberId], t);
+    const old = await fs.query('payments', { userId: order.memberId }, t);
+    if (!u) { // deleted before the money arrived
+      const o = { ...order, status: 'mismatch' }, id = 'pay-' + ref;
+      return { writes: [['payOrders/' + ref, o], ['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: 'high', uid: 'server', text: `Refund due: GHS ${order.amount} from Paystack ${ref} arrived for ${order.name}, whose account was deleted` }]], result: o };
+    }
+    const paid = new Set(old.filter(p => !p.void).map(p => p.month)), fresh = order.months.filter(m => !paid.has(m)), twice = order.months.filter(m => paid.has(m));
+    const writes = [], next = (counter?.next ?? 1000) + (fresh.length ? 1 : 0), receipt = fresh.length ? 'ERP-' + next : '', name = u?.name || order.name;
+    const rows = fresh.map(month => { const n = old.filter(p => p.month === month).length;
+      return { id: `${order.memberId}_${month}${n ? '_' + (n + 1) : ''}`, userId: order.memberId, name, month, amount: order.each, date: today(), method: 'Paystack · ' + NETS[order.provider], note: ref, receipt, by: order.by, byName: 'Paystack online', void: false, paystackRef: ref }; });
+    rows.forEach(r => writes.push(['payments/' + r.id, r]));
+    if (fresh.length) { writes.push(['meta/counter', { next }]); if (fund) writes.push(['meta/fund', { col: Math.round((fund.col + order.each * fresh.length) * 100) / 100, sp: fund.sp }]); }
+    const at = new Date().toISOString();
+    writes.push(['log/pay-' + ref, { id: 'pay-' + ref, t: at, by: 'Paystack', uid: 'server', text: `${receipt || 'No receipt'}: ${name} paid ${fresh.length} month(s) online (${ref})` }]);
+    if (twice.length) writes.push(['sec/pay-' + ref, { id: 'pay-' + ref, t: at, type: 'Payment', sev: 'high', uid: 'server', text: `Refund due to ${name}: ${twice.join(', ')} already paid when Paystack ${ref} arrived (GHS ${order.each * twice.length})` }]);
+    const o = { ...order, status: 'paid', receipt, twice, paidAt: at };
+    writes.push(['payOrders/' + ref, o]);
+    return { writes, result: { ...o, rows } };
+  });
+}
+const DEAD = ['failed', 'reversed'], message = { pay_offline: 'Approve the payment on your phone.', pending: 'Waiting for your network. This can take a minute.', ongoing: 'Waiting for you to approve the payment.', processing: 'Waiting for your network.', queued: 'Waiting for your network.', abandoned: 'Not paid yet. Finish on the Paystack page.' };
+async function check(env, fs, order) {
+  if (['paid', 'test', 'mismatch'].includes(order.status)) return order;
+  const tx = await paystack(env, '/transaction/verify/' + encodeURIComponent(order.ref));
+  if (tx.status === 'success') return settle(env, fs, order.ref, tx);
+  const old = Date.now() - new Date(order.t) > 864e5;
+  if (DEAD.includes(tx.status) || old) { const o = { ...order, status: 'closed', message: tx.gateway_response || '' }; await fs.commit([['payOrders/' + order.ref, o]]); return o; }
+  return { ...order, live: tx.status };
+}
+const view = o => o.status === 'paid' ? { status: 'success', memberId: o.memberId, months: o.months, receipt: o.receipt, twice: o.twice || [], rows: o.rows || [], reference: o.ref }
+  : o.status === 'test' ? { status: 'success', test: true, memberId: o.memberId, reference: o.ref }
+  : o.status === 'closed' ? { status: 'failed', message: o.message || 'The payment was not completed. No money was recorded.' }
+  : o.status === 'mismatch' ? { status: 'failed', message: 'The amount received was different from the amount due. Give the Treasurer this reference: ' + o.ref }
+  : { status: o.live || 'pending', message: message[o.live] || message.pending, reference: o.ref };
+
+async function pay(req, env, fs, path) {
+  if (!env.PAYSTACK_SECRET_KEY) throw new Fail(503, 'Online payment is not set up yet');
+  if (path === 'pay/webhook') {
+    const raw = await req.text(), key = await crypto.subtle.importKey('raw', te.encode(env.PAYSTACK_SECRET_KEY), { name: 'HMAC', hash: 'SHA-512' }, false, ['sign']);
+    if (!same(hex(await crypto.subtle.sign('HMAC', key, te.encode(raw))), req.headers.get('x-paystack-signature') || '')) throw new Fail(401, 'Bad signature');
+    const e = JSON.parse(raw), ref = String(e.data?.reference || '');
+    // The same Paystack account may serve other sites, so unknown references are simply ignored.
+    if (e.event === 'charge.success' && /^erepaw-[0-9a-f]{24}$/.test(ref)) await settle(env, fs, ref, await paystack(env, '/transaction/verify/' + ref));
+    return json({ ok: true });
+  }
+  const me = await member(req, fs);
+  const own = o => { if (!o || (o.memberId !== me.id && !me.recorder)) throw new Fail(404, 'Payment not found'); return o; };
+  if (path === 'pay/status') return json(view(await check(env, fs, own(await fs.get('payOrders/' + cleanRef(new URL(req.url).searchParams.get('ref')))))));
+  const b = await req.json().catch(() => ({}));
+  if (path === 'pay/otp') {
+    const o = own(await fs.get('payOrders/' + cleanRef(b.reference)));
+    const d = await paystack(env, '/charge/submit_otp', { otp: String(b.otp || '').slice(0, 20), reference: o.ref });
+    return json(d.status === 'success' ? view(await check(env, fs, o)) : { status: d.status, message: d.display_text || message[d.status] || d.message, reference: o.ref });
+  }
+  if (path === 'pay/sweep') { // finish payments whose owner closed the app before the answer came
+    const list = await fs.query('payOrders', me.recorder ? { status: 'pending' } : { status: 'pending', memberId: me.id }, null, 15); let done = 0;
+    for (const o of list) try { if ((await check(env, fs, o)).status === 'paid') done++; } catch (e) { console.error(e.message); }
+    return json({ done });
+  }
+  if (path !== 'pay') throw new Fail(404, 'Not found');
+  const id = String(b.memberId || ''), provider = String(b.provider || ''), phone = String(b.phone || '');
+  if (id !== me.id && !me.recorder) throw new Fail(403, 'You can only pay your own dues');
+  if (!Object.hasOwn(NETS, provider)) throw new Fail(400, 'Choose a payment method');
+  if (provider !== 'card' && !/^0\d{9}$/.test(phone)) throw new Fail(400, 'Enter a 10-digit number starting with 0');
+  if (!/^[\w-]{1,60}$/.test(id) || !limit('pay:' + me.uid, 8, 600000)) throw new Fail(429, 'Too many attempts. Wait a few minutes and try again');
+  const [u, waiting, paid] = await Promise.all([fs.get('users/' + id), fs.query('payOrders', { status: 'pending', memberId: id }), fs.query('payments', { userId: id })]);
+  if (!u || !u.contributes || u.active === false) throw new Fail(400, 'This account does not pay dues');
+  for (const o of waiting) { // never charge twice while an earlier prompt is still open
+    const s = await check(env, fs, o);
+    if (s.status === 'paid') return json(view(s));
+    if (s.status === 'pending' && s.live !== 'abandoned' && Date.now() - new Date(o.t) < 300000) throw new Fail(409, 'A payment is already waiting for approval. Approve it, or try again in 5 minutes');
+  }
+  const now = monthIdx(today().slice(0, 7)), from = Math.max(monthIdx(me.settings.startMonth), monthIdx(u.joined)), done = new Set(paid.filter(p => !p.void).map(p => p.month));
+  const months = [...new Set((Array.isArray(b.months) ? b.months : []).map(String))].sort();
+  if (!months.length || months.length > 60 || months.some(m => !/^\d{4}-(0[1-9]|1[0-2])$/.test(m) || monthIdx(m) < from || monthIdx(m) > now + 12)) throw new Fail(400, 'Choose the months to pay for');
+  if (months.some(m => done.has(m))) throw new Fail(409, 'One of these months is already paid. Close this and open it again');
+  const each = Number(me.settings.amount), pesewas = Math.round(each * 100) * months.length, ref = 'erepaw-' + rand(12);
+  if (!(pesewas > 0)) throw new Fail(400, 'The monthly amount is not set');
+  const order = { ref, memberId: id, name: u.name, months, each, amount: pesewas / 100, pesewas, provider, by: me.id, uid: me.uid, status: 'pending', t: new Date().toISOString() };
+  await fs.commit([['payOrders/' + ref, order]]);
+  const origin = new URL(req.url).origin;
+  // Paystack needs an email address. Members have none, so a placeholder on this site is used.
+  const base = { email: `member-${id}@${new URL(origin).hostname === 'localhost' ? 'erepaw.pages.dev' : new URL(origin).hostname}`, amount: pesewas, currency: 'GHS', reference: ref, metadata: { memberId: id, months: months.join(', ') } };
+  try {
+    if (provider === 'card') { const d = await paystack(env, '/transaction/initialize', { ...base, amount: String(pesewas), channels: ['card', 'bank'], callback_url: origin + '/paid.html' }); return json({ status: 'open_url', url: d.authorization_url, reference: ref, message: 'Pay on the Paystack page, then come back here.' }); }
+    const d = await paystack(env, '/charge', { ...base, mobile_money: { phone, provider } });
+    if (d.status === 'success') return json(view(await check(env, fs, order)));
+    if (d.status === 'failed') throw new Fail(402, d.gateway_response || d.message || 'The payment failed');
+    return json({ status: d.status, message: d.display_text || message[d.status] || message.pending, reference: ref });
+  } catch (e) { if (e instanceof Fail) await fs.commit([['payOrders/' + ref, { ...order, status: 'closed', message: e.message }]]); throw e; }
+}
+const cleanRef = r => { if (!/^erepaw-[0-9a-f]{24}$/.test(r || '')) throw new Fail(404, 'Payment not found'); return r; };
+
+/* ===== welfare proof photos on Cloudinary, stored privately ("authenticated") and shown only through this server ===== */
+const sha1 = async (s, as = 'hex') => { const b = await crypto.subtle.digest('SHA-1', te.encode(s)); return as === 'hex' ? hex(b) : btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_'); };
+export const photoUrl = async (cloud, id, secret) => `https://res.cloudinary.com/${cloud}/image/authenticated/s--${(await sha1(id + '.jpg' + secret, 'b64')).slice(0, 8)}--/v1/${id}.jpg`;
+async function photo(req, env, fs) {
+  const cloud = env.CLOUDINARY_CLOUD_NAME, secret = env.CLOUDINARY_API_SECRET, me = await member(req, fs);
+  if (!cloud || !secret || !env.CLOUDINARY_API_KEY) throw new Fail(503, 'Photo upload is not set up yet');
+  const send = async (action, params, file) => {
+    const p = { ...params, timestamp: String(Math.floor(Date.now() / 1000)) }, f = new FormData();
+    p.signature = await sha1(Object.keys(p).sort().map(k => `${k}=${p[k]}`).join('&') + secret); p.api_key = env.CLOUDINARY_API_KEY;
+    Object.entries(p).forEach(([k, v]) => f.append(k, v)); if (file) f.append('file', file, 'proof.jpg');
+    const r = await fetch(`${env.CLOUDINARY_URL_BASE || 'https://api.cloudinary.com'}/v1_1/${cloud}/image/${action}`, { method: 'POST', body: f }), j = await r.json().catch(() => ({}));
+    if (!r.ok) { console.error('Cloudinary', j.error?.message); throw new Fail(502, 'The photo could not be saved'); } return j;
+  };
+  if (req.method === 'POST') {
+    if (!limit('photo:' + me.uid, 10, 3600000)) throw new Fail(429, 'Too many photos. Try again later');
+    const buf = await req.arrayBuffer(), h = new Uint8Array(buf);
+    if (buf.byteLength > 3e6 || h[0] !== 0xff || h[1] !== 0xd8) throw new Fail(400, 'That photo cannot be used');
+    const id = 'erepaw/' + rand(16); await send('upload', { public_id: id, type: 'authenticated' }, new Blob([buf], { type: 'image/jpeg' })); return json({ id });
+  }
+  const r = await fs.get('requests/' + (new URL(req.url).searchParams.get('request') || '').replace(/[^\w-]/g, '_'));
+  if (!r || !/^erepaw\/[0-9a-f]{32}$/.test(r.proof || '') || (r.userId !== me.id && !me.staff)) throw new Fail(404, 'Photo not found');
+  if (req.method === 'DELETE') { if (!me.staff || (!me.admin && ['submitted', 'approved'].includes(r.status))) throw new Fail(403, 'You cannot remove this photo'); await send('destroy', { public_id: r.proof, type: 'authenticated', invalidate: 'true' }); return json({ ok: true }); }
+  const img = await fetch(env.CLOUDINARY_VIEW ? env.CLOUDINARY_VIEW + r.proof : await photoUrl(cloud, r.proof, secret)); if (!img.ok) throw new Fail(502, 'The photo could not be opened');
+  return new Response(img.body, { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' } });
+}
+
+/* ===== two-step sign-in: the secret stays here, and firestore.rules refuse a session until this server has approved it ===== */
+const A32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+export async function totp(secret, step) {
+  const bits = [...secret].map(c => A32.indexOf(c).toString(2).padStart(5, '0')).join(''), key = new Uint8Array(bits.match(/.{8}/g).map(b => parseInt(b, 2))), m = new DataView(new ArrayBuffer(8)); m.setUint32(4, step);
+  const h = new Uint8Array(await crypto.subtle.sign('HMAC', await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']), m.buffer)), o = h[19] & 15;
+  return String((new DataView(h.buffer).getUint32(o) & 0x7fffffff) % 1e6).padStart(6, '0');
+}
+const match = async (s, code) => { const now = Math.floor(Date.now() / 30000); for (const d of [0, -1, 1]) if (same(await totp(s, now + d), code)) return now + d; return 0; };
+async function twoStep(req, fs) {
+  const me = await member(req, fs, { beforeCode: true });
+  if (req.method === 'GET') return json({ on: !!me.login.tfa, ok: me.verified });
+  const b = await req.json().catch(() => ({})), code = String(b.code || '').replace(/\s/g, '').toUpperCase(), T = 'tfa/' + me.uid, M = 'mfa/' + me.uid, L = 'logins/' + me.uid;
+  const allow = { s: [...(me.mfa?.s || []).slice(-9), me.authTime] };
+  if (b.action === 'setup') {
+    if (me.login.tfa) throw new Fail(409, 'Two-step sign-in is already on');
+    if (!/^[A-Z2-7]{32}$/.test(b.secret || '')) throw new Fail(400, 'Bad setup key');
+    const last = await match(b.secret, code); if (!last) throw new Fail(400, 'That code did not match. Check your phone’s clock and try again');
+    const codes = Array.from({ length: 5 }, () => [...crypto.getRandomValues(new Uint8Array(10))].map(x => A32[x & 31]).join(''));
+    await fs.commit([[T, { s: b.secret, last, fails: 0, until: 0, rc: await Promise.all(codes.map(c => sha1(me.uid + c))) }], [M, allow], [L, { tfa: true }, true]]);
+    return json({ codes });
+  }
+  if (b.action === 'off') { if (!me.verified) throw new Fail(403, 'Enter your code first'); await fs.commit([[L, { tfa: false }, true], [T, { s: '', last: 0, rc: [], fails: 0, until: 0 }], [M, { s: [] }]]); return json({ ok: true }); }
+  if (b.action !== 'verify') throw new Fail(404, 'Not found');
+  const r = await fs.transact(async t => {
+    const k = await fs.get(T, t); if (!k?.s) return { writes: [], result: { bad: 'Two-step sign-in is not set up' } };
+    if (k.until > Date.now()) return { writes: [], result: { bad: 'Too many wrong codes. Try again in 15 minutes' } };
+    const step = await match(k.s, code), i = k.rc.indexOf(await sha1(me.uid + code));
+    if (step > k.last) return { writes: [[T, { ...k, last: step, fails: 0 }], [M, allow]], result: {} };
+    if (i >= 0) return { writes: [[T, { ...k, rc: k.rc.filter((_, n) => n !== i), fails: 0 }], [M, allow]], result: { recovery: true } };
+    const fails = (k.fails || 0) + 1;
+    return { writes: [[T, { ...k, fails: fails % 5, until: fails >= 5 ? Date.now() + 900000 : 0 }]], result: { bad: 'That code is not right' } };
+  });
+  if (r.bad) throw new Fail(403, r.bad); return json({ ok: true, ...r });
+}
+
+/* sign-in problems happen before anyone is signed in, so the page reports them here for the Security Centre */
+const EVENTS = { 'Failed sign-in': ['low', n => `Wrong sign-in for "${n}"`], Lockout: ['high', n => `Repeated wrong passwords for "${n}"`], Blocked: ['med', n => `Sign-in attempt on locked username "${n}"`], 'Failed code': ['med', n => `Two-step check not passed for "${n}"`], Lockdown: ['med', n => `Sign-in refused during lockdown for "${n}"`] };
+async function event(req, fs) {
+  const b = await req.json().catch(() => ({})), e = Object.hasOwn(EVENTS, b.type) && EVENTS[b.type]; if (!e) throw new Fail(400, 'Bad event');
+  if (!limit('ev:' + (req.headers.get('CF-Connecting-IP') || ''), 10, 60000) || !limit('ev', 150, 3600000)) throw new Fail(429, 'Slow down');
+  const id = 'ev-' + rand(8), who = String(b.user || '').toLowerCase().replace(/[^\w.@+-]/g, '').slice(0, 40), s = await fs.get('meta/settings'), c = req.cf || {};
+  const geo = s?.geo && Number(c.latitude) ? { lat: Number(c.latitude), lon: Number(c.longitude), city: c.city || '', country: c.country || '', ip: req.headers.get('CF-Connecting-IP') || '' } : undefined;
+  await fs.commit([['sec/' + id, { id, t: new Date().toISOString(), type: b.type, sev: e[0], text: e[1](who), uid: 'server', geo }]]); return json({ ok: true });
+}
+
+export async function handle(req, env) {
+  const path = new URL(req.url).pathname.replace(/^\/api\/?/, '').replace(/\/$/, ''), fs = store(env);
+  try {
+    if (path === 'config') { const up = !!env.SERVER_PASSWORD, k = env.PAYSTACK_SECRET_KEY || ''; return json({ server: up, pay: up && !!k, test: k.startsWith('sk_test'), photos: up && !!(env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET) }); }
+    if (path !== 'pay/status' && path !== 'photo' && path !== 'tfa' && req.method !== 'POST') throw new Fail(405, 'Not allowed');
+    if (path === 'event') return await event(req, fs);
+    if (path === 'tfa') return await twoStep(req, fs);
+    if (path === 'photo') return await photo(req, env, fs);
+    if (path === 'pay' || path.startsWith('pay/')) return await pay(req, env, fs, path);
+    throw new Fail(404, 'Not found');
+  } catch (e) {
+    if (e instanceof Fail) return json({ message: e.message }, e.status);
+    console.error(e.stack || e); return json({ message: 'Something went wrong on the server. Please try again.' }, 500);
+  }
+}

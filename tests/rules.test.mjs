@@ -1,30 +1,15 @@
 // Security rules tests. Run with: npm test
 import { test, before } from 'node:test';
-import assert from 'node:assert/strict';
 import { initializeApp } from 'firebase/app';
-import { getAuth, connectAuthEmulator, createUserWithEmailAndPassword, signInWithEmailAndPassword } from 'firebase/auth';
-import { getFirestore, connectFirestoreEmulator, doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, query, where } from 'firebase/firestore';
+import { getAuth, connectAuthEmulator, signInWithEmailAndPassword } from 'firebase/auth';
+import { getFirestore, connectFirestoreEmulator, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, query, where } from 'firebase/firestore';
+import { AP, FP, P, who, d, c, no, makeServer } from './helpers.mjs';
 
-const AP = process.env.AUTH_PORT || 9099, FP = +(process.env.FS_PORT || 8080);
-const P = 'demo-erepaw', R = 'erepaw/main/';
-let n = 0;
-async function who(email, verified) {
-  const app = initializeApp({ apiKey: 'demo', projectId: P }, 'a' + n++), a = getAuth(app), db = getFirestore(app);
-  connectAuthEmulator(a, `http://127.0.0.1:${AP}`, { disableWarnings: true }); connectFirestoreEmulator(db, '127.0.0.1', FP);
-  if (!email) return { db };
-  let { user } = await createUserWithEmailAndPassword(a, email, 'Passw0rd!');
-  if (verified) {
-    await fetch(`http://127.0.0.1:${AP}/identitytoolkit.googleapis.com/v1/projects/${P}/accounts:update`, { method: 'POST', headers: { Authorization: 'Bearer owner', 'content-type': 'application/json' }, body: JSON.stringify({ localId: user.uid, emailVerified: true }) });
-    ({ user } = await signInWithEmailAndPassword(a, email, 'Passw0rd!')); await user.getIdToken(true);
-  }
-  return { db, uid: user.uid };
-}
-const d = (u, p) => doc(u.db, R + p), c = (u, p) => collection(u.db, R + p);
-const no = p => assert.rejects(p, e => e.code === 'permission-denied');
 const pay = (o = {}) => ({ id: 'm1_2026-01', userId: 'm1', name: 'M', month: '2026-01', amount: 50, by: 't1', void: false, receipt: 'ERP-1001', ...o });
-let owner, treas, exec, mem, mem2, off, stranger, anon;
+let server, owner, treas, exec, mem, mem2, off, stranger, anon;
 
 before(async () => {
+  await makeServer(); server = await who('server@erepaw.invalid');
   owner = await who('tprincenana@gmail.com', true);
   [treas, exec, mem, mem2, off, stranger] = await Promise.all(['t', 'e', 'm', 'm2', 'o', 's'].map(x => who(x + '@erepaw.invalid')));
   anon = await who();
@@ -86,4 +71,44 @@ test('treasurer records but cannot edit, void, delete or promote', async () => {
 test('admin can void and delete; other collections stay closed', async () => {
   await updateDoc(d(owner, 'payments/m2_2026-01'), { void: true }); await deleteDoc(d(owner, 'users/n')); await getDocs(c(owner, 'log'));
   await no(getDoc(doc(owner.db, 'other/x')));
+});
+
+const rq = (o = {}) => ({ id: 'r1', userId: 'm1', type: 'Medical', amount: 300, eventDate: '2026-01-01', note: 'x', proof: '', status: 'submitted', t: 'x', hist: [{ t: 'x', by: 'm', text: 'Submitted' }], ...o });
+const step = (status, more = {}) => ({ status, hist: [...rq().hist, { t: 'y', by: 'z', text: status }], ...more });
+test('welfare requests: apply, decide, pay, never on your own', async () => {
+  await updateDoc(d(owner, 'meta/settings'), { welfare: { minMonths: 1, maxArrears: 0, benefits: { Medical: 300 } }, approvers: ['e1'] });
+  await no(setDoc(d(mem, 'requests/r1'), rq({ amount: 9000 }))); await no(setDoc(d(mem, 'requests/r1'), rq({ status: 'approved' }))); await no(setDoc(d(mem, 'requests/r1'), rq({ userId: 'm2' })));
+  await no(setDoc(d(mem, 'requests/r1'), rq({ proof: 'https://evil' })));
+  await setDoc(d(mem, 'requests/r1'), rq()); await no(getDoc(d(mem2, 'requests/r1'))); await getDocs(query(c(mem, 'requests'), where('userId', '==', 'm1')));
+  await no(updateDoc(d(mem, 'requests/r1'), step('approved'))); await no(updateDoc(d(treas, 'requests/r1'), step('approved'))); await no(updateDoc(d(exec, 'requests/r1'), step('approved', { amount: 1 })));
+  await no(updateDoc(d(exec, 'requests/r1'), { status: 'approved', hist: [{ text: 'a' }, { text: 'b' }] })); await no(updateDoc(d(treas, 'requests/r1'), step('paid', { expenseId: 'x' })));
+  await updateDoc(d(exec, 'requests/r1'), step('approved')); await no(updateDoc(d(mem, 'requests/r1'), { ...step('cancelled') }));
+  const h = [...step('approved').hist, { t: 'z', by: 't', text: 'Paid' }];
+  await no(updateDoc(d(exec, 'requests/r1'), { status: 'paid', expenseId: 'x', hist: h })); await updateDoc(d(treas, 'requests/r1'), { status: 'paid', expenseId: 'x', hist: h });
+  await setDoc(d(exec, 'requests/r2'), rq({ id: 'r2', userId: 'e1' })); await no(updateDoc(d(exec, 'requests/r2'), step('approved'))); await updateDoc(d(exec, 'requests/r2'), step('cancelled'));
+});
+test('security events, server-only data and contact details', async () => {
+  const e = { id: 's1', t: 'x', type: 'Blocked', sev: 'high', text: 'x', uid: mem.uid };
+  await setDoc(d(mem, 'sec/s1'), e); await no(getDoc(d(mem, 'sec/s1'))); await no(updateDoc(d(mem, 'sec/s1'), { text: 'y' })); await updateDoc(d(mem, 'sec/s1'), { geo: { lat: 1, lon: 1, city: '', country: '', ip: '' } });
+  await no(setDoc(d(mem, 'sec/s2'), { ...e, uid: exec.uid })); await no(setDoc(d(anon, 'sec/s3'), e)); await getDocs(c(owner, 'sec'));
+  for (const u of [owner, treas, mem, anon]) for (const p of ['tfa/x', 'mfa/' + (u.uid || 'x'), 'payOrders/x']) { await no(getDoc(d(u, p))); await no(setDoc(d(u, p), { s: [1] })); }
+  await no(getDoc(d(treas, 'meta/admin'))); await setDoc(d(treas, 'meta/contact'), { name: 'T', phone: '1' }); await getDoc(d(mem, 'meta/contact')); await no(setDoc(d(mem, 'meta/contact'), { name: 'M' }));
+});
+test('the server login can do only its own work', async () => {
+  await getDoc(d(server, 'logins/' + mem.uid)); await no(updateDoc(d(server, 'logins/' + mem.uid), { role: 'admin' })); await no(getDocs(c(server, 'users'))); await no(deleteDoc(d(server, 'payments/m2_2026-01')));
+  await no(updateDoc(d(server, 'users/m1'), { role: 'admin' })); await no(updateDoc(d(server, 'payments/m2_2026-01'), { void: true })); await no(setDoc(d(server, 'meta/settings'), { amount: 1 }));
+});
+test('two-step: a session without a checked code gets nothing, even for the owner', async () => {
+  for (const u of [mem2, owner]) {
+    const at = JSON.parse(atob((await u.user.getIdToken()).split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).auth_time;
+    await setDoc(d(server, 'mfa/' + u.uid), { s: [] }); await setDoc(d(owner, 'logins/' + owner.uid), { memberId: 'admin', role: 'admin', treasurer: false, active: true }).catch(() => {});
+    await updateDoc(d(server, 'logins/' + u.uid), { tfa: true });
+    await no(getDoc(d(u, 'meta/settings'))); await no(updateDoc(d(u, 'logins/' + u.uid), { tfa: false }));
+    await setDoc(d(server, 'mfa/' + u.uid), { s: [at] }); await getDoc(d(u, 'meta/settings')); await updateDoc(d(server, 'logins/' + u.uid), { tfa: false });
+  }
+});
+test('lockdown keeps out everyone except administrators', async () => {
+  await updateDoc(d(owner, 'meta/settings'), { lockdown: true });
+  await no(getDoc(d(treas, 'meta/settings'))); await no(getDocs(c(exec, 'users'))); await no(getDoc(d(mem, 'users/m1'))); await getDocs(c(owner, 'users'));
+  await updateDoc(d(owner, 'meta/settings'), { lockdown: false }); await getDoc(d(mem, 'meta/settings'));
 });

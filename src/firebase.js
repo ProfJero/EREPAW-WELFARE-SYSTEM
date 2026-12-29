@@ -3,13 +3,13 @@
 import { initializeApp, deleteApp } from 'firebase/app';
 import { getAnalytics, isSupported } from 'firebase/analytics';
 import {
-  getAuth, connectAuthEmulator, inMemoryPersistence, browserLocalPersistence, browserSessionPersistence,
+  initializeAuth, connectAuthEmulator, inMemoryPersistence, indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence,
   setPersistence, onAuthStateChanged, signInWithEmailAndPassword, signOut, createUserWithEmailAndPassword,
   sendPasswordResetEmail, sendEmailVerification, updatePassword, reauthenticateWithCredential, EmailAuthProvider
 } from 'firebase/auth';
 import {
   getFirestore, connectFirestoreEmulator, doc, collection, query, where, orderBy, limit,
-  getDoc, onSnapshot, writeBatch, runTransaction
+  getDoc, getDocs, onSnapshot, writeBatch, runTransaction
 } from 'firebase/firestore';
 
 const live = {
@@ -21,16 +21,18 @@ const live = {
   appId: '1:304905906244:web:94854ddf25781796ea3411',
   measurementId: 'G-9N9P0KH82P'
 };
-// Local testing only: http://localhost:PORT/?emulator uses the Firebase emulators.
+// Local testing only: http://localhost:PORT/?emulator uses the Firebase emulators (?emulator=9098,8081 for other ports).
 const EMU = ['localhost', '127.0.0.1'].includes(location.hostname) && location.search.includes('emulator');
+const [AUTH_PORT, DATA_PORT] = (new URLSearchParams(location.search).get('emulator') || '9099,8080').split(',').map(Number);
 const config = EMU ? { apiKey: 'demo', projectId: 'demo-erepaw' } : live;
 
 const app = initializeApp(config);
-const auth = getAuth(app);
+// No popup sign-in is used, so no outside scripts are loaded.
+const auth = initializeAuth(app, { persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence] });
 const db = getFirestore(app);
 if (EMU) {
-  connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
-  connectFirestoreEmulator(db, '127.0.0.1', 8080);
+  connectAuthEmulator(auth, 'http://localhost:' + AUTH_PORT, { disableWarnings: true });
+  connectFirestoreEmulator(db, 'localhost', DATA_PORT);
 } else {
   isSupported().then(ok => ok && getAnalytics(app)).catch(() => {});
 }
@@ -47,7 +49,25 @@ const isHidden = email => String(email || '').endsWith(HIDDEN);
 const pending = new Set();
 const track = p => { pending.add(p); const done = () => pending.delete(p); p.then(done, done); return p; };
 
+// Runs something on a second app instance, so the current session is not touched.
+async function aside(fn) {
+  const second = initializeApp(config, 'aside-' + Date.now() + Math.random());
+  try {
+    const a = initializeAuth(second, { persistence: inMemoryPersistence });
+    if (EMU) connectAuthEmulator(a, 'http://localhost:' + AUTH_PORT, { disableWarnings: true });
+    return await fn(a);
+  } finally { await deleteApp(second); }
+}
+
+// Parts added after the first release. If the published rules are older than the app, these stay empty
+// and the rest keeps working; the app then asks the admin to publish firestore.rules.
+const NEWER = ['requests', 'sec', 'inc', 'meta/contact', 'meta/admin'], closed = new Set();
+const part = path => path.startsWith('meta/') ? path : path.split('/')[0];
+
 window.FB = {
+  oldRules: () => closed.size > 0,
+  token: () => auth.currentUser ? auth.currentUser.getIdToken() : null,
+  checkPassword: p => aside(a => signInWithEmailAndPassword(a, auth.currentUser.email, p)).then(() => true, e => { if (/invalid-credential|wrong-password/.test(e.code)) return false; throw e; }),
   isHidden,
   onUser: cb => onAuthStateChanged(auth, cb),
 
@@ -74,19 +94,15 @@ window.FB = {
     await updatePassword(u, next);
   },
   // Creates a sign-in for someone else, on a second app instance so the current user stays signed in.
-  async createLogin(password) {
-    const second = initializeApp(config, 'new-login-' + Date.now());
-    try {
-      const a = getAuth(second);
-      if (EMU) connectAuthEmulator(a, 'http://127.0.0.1:9099', { disableWarnings: true });
-      await setPersistence(a, inMemoryPersistence);
-      const id = [...crypto.getRandomValues(new Uint8Array(12))].map(x => x.toString(16).padStart(2, '0')).join('');
-      const { user } = await createUserWithEmailAndPassword(a, 'u-' + id + HIDDEN, password);
-      return { uid: user.uid, loginEmail: user.email };
-    } finally { await deleteApp(second); }
-  },
+  createLogin: password => aside(async a => {
+    const id = [...crypto.getRandomValues(new Uint8Array(12))].map(x => x.toString(16).padStart(2, '0')).join('');
+    const { user } = await createUserWithEmailAndPassword(a, 'u-' + id + HIDDEN, password);
+    return { uid: user.uid, loginEmail: user.email };
+  }),
 
   async profile(uid) { const s = await getDoc(ref('logins/' + uid)); return s.exists() ? s.data() : null; },
+  // False while a lockdown keeps this account out.
+  canOpen: () => getDoc(ref('meta/settings')).then(() => true, e => { if (e.code === 'permission-denied') return false; throw e; }),
   // First sign-in of the owner. The rules only allow this for the verified admin address.
   async bootstrapAdmin(user, settings) {
     const [u, s] = await Promise.all([getDoc(ref('users/admin')), getDoc(ref('meta/settings'))]);
@@ -103,29 +119,47 @@ window.FB = {
 
   // Live data, limited to what the role may read. Resolves once every part has loaded from the server.
   listen(uid, p, onData, onError) {
+    closed.clear();
     const staff = p.role !== 'member', admin = p.role === 'admin', rec = admin || p.treasurer, stops = [];
     const one = path => ['doc', path, ref(path)], many = (name, q = col(name)) => ['col', name, q];
-    const parts = [one('logins/' + uid), one('meta/settings'), one('meta/fund'), many('announcements')];
-    if (staff) parts.push(many('users'), many('payments'), many('expenses'));
-    else parts.push(['self', 'users', ref('users/' + p.memberId)], many('payments', query(col('payments'), where('userId', '==', p.memberId))));
+    const parts = [one('logins/' + uid), one('meta/settings'), one('meta/fund'), one('meta/contact'), many('announcements')];
+    if (staff) parts.push(many('users'), many('payments'), many('expenses'), many('requests'));
+    else parts.push(['self', 'users', ref('users/' + p.memberId)], ...['payments', 'requests'].map(n => many(n, query(col(n), where('userId', '==', p.memberId)))));
     if (rec) parts.push(one('meta/private'), one('meta/counter'));
-    if (admin) parts.push(many('log', query(col('log'), orderBy('t', 'desc'), limit(300))));
+    if (admin) parts.push(one('meta/admin'), many('inc'), ...['log', 'sec'].map(n => many(n, query(col(n), orderBy('t', 'desc'), limit(500)))));
+    let opened = false;
     const ready = Promise.all(parts.map(([kind, name, target]) => new Promise((res, rej) => {
       stops.push(onSnapshot(target, { includeMetadataChanges: true }, s => {
         const data = kind === 'col' ? s.docs.map(d => d.data()) : kind === 'self' ? (s.exists() ? [s.data()] : []) : (s.exists() ? s.data() : null);
         onData(name.startsWith('logins/') ? 'login' : name, data, s.metadata.hasPendingWrites);
         if (!s.metadata.fromCache) res();
-      }, e => { rej(e); onError(e); }));
-    })));
+      }, e => {
+        if (e.code === 'permission-denied' && NEWER.includes(name) && !opened) { NEWER.forEach(n => closed.add(n)); return res(); /* they are published together */ }
+        rej(e); onError(e);
+      }));
+    }))).then(() => { opened = true; });
     return { ready, stop: () => stops.forEach(f => f()) };
   },
 
+  // Deletes entries older than a moment, including those not loaded on this page.
+  async purge(name, before) {
+    if (closed.has(name)) return;
+    for (;;) {
+      const s = await getDocs(query(col(name), where('t', '<', before), limit(400)));
+      if (s.empty) return;
+      const b = writeBatch(db); s.docs.forEach(d => b.delete(d.ref)); await b.commit();
+    }
+  },
+
+  // Everything is under erepaw/main. Login documents are merged so the server's two-step flag is kept.
   // writes: [path, data] to set, [path, null] to delete
   commit(writes) {
+    if (closed.has('requests') && writes.some(([p]) => p.startsWith('requests/'))) return Promise.reject(new Error('the updated security rules have not been published yet'));
+    writes = writes.filter(([p]) => !closed.has(part(p)));
     const jobs = [];
     for (let i = 0; i < writes.length; i += 400) {
       const b = writeBatch(db);
-      writes.slice(i, i + 400).forEach(([path, data]) => data === null ? b.delete(ref(path)) : b.set(ref(path), data));
+      writes.slice(i, i + 400).forEach(([path, data]) => data === null ? b.delete(ref(path)) : b.set(ref(path), data, { merge: path.startsWith('logins/') }));
       jobs.push(b.commit());
     }
     return track(Promise.all(jobs));

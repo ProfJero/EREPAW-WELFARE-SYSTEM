@@ -8,24 +8,36 @@ service cloud.firestore {
       function loginDoc(p) { return /databases/$(database)/documents/erepaw/main/logins/$(p); }
       function signedIn() { return request.auth != null; }
       // The permanent administrator. The address must be verified, so nobody can claim it by signing up first.
-      function isOwner() {
+      function ownerEmail() {
         return signedIn() && request.auth.token.email == 'tprincenana@gmail.com' && request.auth.token.email_verified == true;
       }
       function hasLogin() { return signedIn() && exists(loginDoc(request.auth.uid)); }
       function me() { return get(loginDoc(request.auth.uid)).data; }
-      function active() { return hasLogin() && me().active == true; }
+      // Two-step sign-in: the server lists the sessions (by sign-in time) whose code it has checked.
+      function passed() {
+        return me().get('tfa', false) != true
+          || request.auth.token.auth_time in get(/databases/$(database)/documents/erepaw/main/mfa/$(request.auth.uid)).data.s;
+      }
+      function settings() { return get(/databases/$(database)/documents/erepaw/main/meta/settings).data; }
+      function active() {
+        return hasLogin() && me().active == true && passed() && (me().role == 'admin' || settings().get('lockdown', false) != true);
+      }
+      function isOwner() { return ownerEmail() && (!hasLogin() || passed()); }
       function isAdmin() { return isOwner() || (active() && me().role == 'admin'); }
+      // The site's own server (functions/api). It signs in with this one account and can do only what is listed below.
+      function isServer() { return signedIn() && request.auth.uid == 'yxH7Gz5bGqZILCvti2Iwe3yh3mq2'; }
       function isStaff() { return isAdmin() || (active() && me().role == 'executive'); }
       function canRecord() { return isAdmin() || (active() && me().role == 'executive' && me().treasurer == true); }
 
       // uid -> member and role. This is what every permission is based on.
       match /logins/{uid} {
-        allow get: if isAdmin() || (signedIn() && request.auth.uid == uid);
+        allow get: if isAdmin() || isServer() || (signedIn() && request.auth.uid == uid);
         allow list: if isAdmin();
         allow create: if isAdmin() || (canRecord()
           && request.resource.data.keys().hasOnly(['memberId', 'role', 'treasurer', 'active'])
           && request.resource.data.role == 'member' && request.resource.data.treasurer == false);
-        allow update, delete: if isAdmin();
+        allow update: if isAdmin() || (isServer() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['tfa']));
+        allow delete: if isAdmin();
       }
 
       // username -> hidden sign-in address. Read one at a time before sign-in; cannot be listed.
@@ -37,7 +49,7 @@ service cloud.firestore {
       }
 
       match /users/{id} {
-        allow get: if isStaff() || (active() && me().memberId == id);
+        allow get: if isStaff() || isServer() || (active() && me().memberId == id);
         allow list: if isStaff();
         allow create: if isAdmin() || (canRecord() && request.resource.data.id == id
           && request.resource.data.role == 'member' && request.resource.data.title == '');
@@ -49,8 +61,8 @@ service cloud.firestore {
       }
 
       match /payments/{id} {
-        allow read: if isStaff() || (active() && resource.data.userId == me().memberId);
-        allow create: if isAdmin() || (canRecord() && request.resource.data.id == id
+        allow read: if isStaff() || isServer() || (active() && resource.data.userId == me().memberId);
+        allow create: if isAdmin() || (isServer() && request.resource.data.byName == 'Paystack online' && request.resource.data.amount > 0) || (canRecord() && request.resource.data.id == id
           && request.resource.data.by == me().memberId && request.resource.data.void == false
           && request.resource.data.amount is number && request.resource.data.amount > 0
           && id.split('_')[0] == request.resource.data.userId && id.split('_')[1] == request.resource.data.month);
@@ -70,20 +82,72 @@ service cloud.firestore {
 
       match /log/{id} {
         allow read, delete: if isAdmin();
-        allow create: if isAdmin() || (active() && request.resource.data.uid == request.auth.uid
+        allow create: if isAdmin() || isServer() || (active() && request.resource.data.uid == request.auth.uid
           && request.resource.data.keys().hasOnly(['id', 't', 'by', 'text', 'uid'])
           && request.resource.data.text is string && request.resource.data.text.size() < 1000);
       }
 
-      match /meta/settings { allow read: if isAdmin() || active(); allow write: if isAdmin(); }
+      // Welfare requests. Nobody decides on their own request, and history can only be added to.
+      match /requests/{id} {
+        function isApprover() {
+          return isAdmin() || (active() && me().role == 'executive' && (
+            settings().get('approvers', null) is list ? me().memberId in settings().approvers
+            : get(/databases/$(database)/documents/erepaw/main/users/$(me().memberId)).data.get('title', '').lower().trim() in ['chairman', 'chairperson', 'secretary']));
+        }
+        function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+        function notOwn() { return resource.data.userId != me().memberId; }
+        function addsHistory() {
+          return request.resource.data.hist.size() == resource.data.hist.size() + 1
+            && request.resource.data.hist[0:resource.data.hist.size()] == resource.data.hist;
+        }
+        function goes(from, to) { return resource.data.status == from && request.resource.data.status in to; }
+        allow read: if isStaff() || isServer() || (active() && resource.data.userId == me().memberId);
+        allow create: if isAdmin() || (active() && request.resource.data.id == id
+          && (isStaff() || request.resource.data.userId == me().memberId)
+          && request.resource.data.keys().hasOnly(['id', 'userId', 'type', 'amount', 'eventDate', 'note', 'proof', 'status', 't', 'hist'])
+          && request.resource.data.status == 'submitted' && request.resource.data.hist.size() == 1
+          && request.resource.data.type is string && request.resource.data.amount is number && request.resource.data.amount > 0
+          && (settings().get('welfare', null) == null || settings().welfare.benefits[request.resource.data.type] == request.resource.data.amount)
+          && request.resource.data.note is string && request.resource.data.note.size() <= 600
+          && request.resource.data.proof.matches('(erepaw/[0-9a-f]{32})?'));
+        allow update: if isAdmin() || (addsHistory() && (
+          (changed().hasOnly(['status', 'hist']) && (
+            (goes('submitted', ['approved', 'declined']) && isApprover() && notOwn())
+            || (goes('submitted', ['cancelled']) && active() && !notOwn())))
+          || (changed().hasOnly(['status', 'hist', 'expenseId']) && goes('approved', ['paid']) && canRecord() && notOwn())
+          || (changed().hasOnly(['proof', 'hist']) && request.resource.data.proof == '' && isStaff() && !(resource.data.status in ['submitted', 'approved']))));
+        allow delete: if isAdmin();
+      }
+
+      // Security events (written by anyone signed in, read by admins) and how each incident was handled.
+      match /sec/{id} {
+        allow read, delete: if isAdmin();
+        allow create: if isAdmin() || isServer() || (active() && request.resource.data.uid == request.auth.uid
+          && request.resource.data.keys().hasOnly(['id', 't', 'type', 'sev', 'text', 'uid'])
+          && request.resource.data.text is string && request.resource.data.text.size() < 1000
+          && request.resource.data.type is string && request.resource.data.type.size() < 40);
+        allow update: if isAdmin() || (active() && resource.data.uid == request.auth.uid && !('geo' in resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['geo']) && request.resource.data.geo.keys().hasOnly(['lat', 'lon', 'city', 'country', 'ip']));
+      }
+      match /inc/{id} { allow read, write: if isAdmin(); }
+
+      // Server only: online payment orders, two-step keys and checked sessions.
+      match /payOrders/{id} { allow read, create, update: if isServer(); }
+      match /tfa/{uid} { allow read, create, update: if isServer(); }
+      match /mfa/{uid} { allow read, create, update: if isServer(); }
+
+      match /meta/settings { allow read: if isAdmin() || isServer() || active(); allow write: if isAdmin(); }
+      match /meta/admin    { allow read, write: if isAdmin(); }
+      // The Treasurer's name and phone, for the "Call Treasurer" button.
+      match /meta/contact  { allow read: if isAdmin() || active(); allow write: if canRecord(); }
       match /meta/private  { allow read: if canRecord(); allow write: if isAdmin(); }
       // Fund totals only, so members can see the balance without seeing other people's payments.
-      match /meta/fund     { allow read: if isAdmin() || active(); allow write: if canRecord(); }
+      match /meta/fund     { allow read: if isAdmin() || isServer() || active(); allow write: if canRecord() || isServer(); }
       match /meta/counter  {
-        allow read: if canRecord();
+        allow read: if canRecord() || isServer();
         allow write: if isAdmin();
-        allow create: if canRecord();
-        allow update: if canRecord() && request.resource.data.next == resource.data.next + 1;
+        allow create: if canRecord() || isServer();
+        allow update: if (canRecord() || isServer()) && request.resource.data.next == resource.data.next + 1;
       }
     }
 

@@ -7,7 +7,8 @@ Live site: https://erepaw.pages.dev (Cloudflare Pages). Sign-in and data: Fireba
 | `public/index.html` | The app |
 | `src/firebase.js` | Firebase sign-in and Firestore code, bundled to `public/firebase.js` |
 | `firestore.rules` | Who may read and write what. **Must be published in Firebase.** |
-| `tests/` | Tests of the rules |
+| `functions/`, `server/api.js` | The server: Paystack, photos, two-step sign-in, reports of failed sign-ins |
+| `tests/` | Tests of the rules and the server |
 
 ## Publish the Firestore rules
 
@@ -21,18 +22,36 @@ Publishing replaces the project's current rules. If another app uses this projec
 - A browser cannot change another person's Firebase password, so **Reset** creates a new login for the member and removes access from the old one. Unused logins stay listed in Firebase Authentication without any access.
 - Members can read only their own profile and payments, plus the fund totals.
 
-## Online payments
+## Online payments (Paystack)
 
-Hidden until `PAY_SERVER` in `public/index.html` is set. Members cannot write payments, so the payment server must save them itself with the Firebase Admin SDK.
+Members see **Pay my dues** once `PAYSTACK_SECRET_KEY` is set. `server/api.js` works out the amount, asks Paystack to charge, checks the result with Paystack and only then saves the payment and receipt. The browser is never trusted with any of that.
+
+1. Cloudflare → Workers & Pages → `erepaw` → Settings → Variables and Secrets → add the **secret** `PAYSTACK_SECRET_KEY`, then redeploy.
+2. Paystack → Settings → API Keys & Webhooks → webhook URL: `https://erepaw.pages.dev/api/pay/webhook`. Without it, payments are still confirmed when the member checks, or next signs in.
+
+A test key (`sk_test_…`) shows a test banner and never adds anything to the records.
+If a payment arrives for a month already paid, or for the wrong amount, it appears in the Security Centre with the Paystack reference.
+
+## Server settings (Cloudflare Pages → `erepaw`)
+
+| Name | Use |
+| --- | --- |
+| `SERVER_EMAIL`, `SERVER_PASSWORD` | The server's own Firebase login. Its user ID is `isServer` in `firestore.rules`, which limits what it can do |
+| `PAYSTACK_SECRET_KEY` | Online payment |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Photos of proof on welfare requests, stored privately. The photo field is hidden until all three are set |
+
+## Two-step sign-in and lockdown
+
+Both are enforced by the server and the rules, not only by the page. If an admin loses both their phone and recovery codes, delete the `tfa` field of their document in Firestore under `erepaw/main/logins`.
 
 ## Deploying
 
-Cloudflare Pages publishes the `public` folder on every push to `main`. There is no build step on Cloudflare, so commit `public/firebase.js` after rebuilding it.
+Cloudflare Pages publishes the `public` folder on every push to `main`. Functions in `functions/` go live with it. There is no build step on Cloudflare, so commit `public/firebase.js` after rebuilding it.
 
 ## Commands
 
 ```bash
 npm install
 npm run build    # after changing src/firebase.js
-npm test         # rules tests, needs Java 21 or newer
+npm test         # rules and server tests, needs Java 21 or newer
 ```
