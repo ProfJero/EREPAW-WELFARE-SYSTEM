@@ -24,12 +24,12 @@ Publishing replaces the project's current rules. If another app uses this projec
 
 ## Online payments (Paystack)
 
-Members see **Pay my dues** once `PAYSTACK_SECRET_KEY` is set. `server/api.js` works out the amount, asks Paystack to charge, checks the result with Paystack and only then saves the payment and receipt. The browser is never trusted with any of that.
+Members see **Pay my dues** once `PAYSTACK_SECRET_KEY` is set. `server/api.js` works out the amount, opens the payment with Paystack, checks the result with Paystack and only then saves the payment and receipt. The browser is never trusted with any of that. The member pays on Paystack's own page, which `public/index.html` shows in a frame using Paystack's official script (`js.paystack.co/v2/inline.js`). If the frame cannot open, a button opens the same page in full.
 
 1. Cloudflare → Workers & Pages → `erepaw` → Settings → Variables and Secrets → add the **secret** `PAYSTACK_SECRET_KEY`, then redeploy.
 2. Paystack → Settings → API Keys & Webhooks → webhook URL: `https://erepaw.pages.dev/api/pay/webhook`. Without it, payments are still confirmed when the member checks, or next signs in.
 
-A test key (`sk_test_…`) shows a test banner and never adds anything to the records.
+A test key (`sk_test_…`) shows a test banner. Test payments are saved like real ones but marked TEST, so every dashboard can be checked; an admin clears them with **Remove test payments** before going live.
 If a payment arrives for a month already paid, or for the wrong amount, it appears in the Security Centre with the Paystack reference.
 
 ## Server settings (Cloudflare Pages → `erepaw`)

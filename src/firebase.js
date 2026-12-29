@@ -81,6 +81,7 @@ window.FB = {
     await setPersistence(auth, keep ? browserLocalPersistence : browserSessionPersistence);
     return (await signInWithEmailAndPassword(auth, email, password)).user;
   },
+  settled: () => Promise.race([Promise.allSettled([...pending]), new Promise(r => setTimeout(r, 4000))]),
   async logout() {
     await Promise.race([Promise.allSettled([...pending]), new Promise(r => setTimeout(r, 3000))]);
     await signOut(auth);

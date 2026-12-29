@@ -2,7 +2,8 @@
 // Holds the secrets the browser must never see: Paystack, Cloudinary and the server's own Firebase login.
 // Secrets: SERVER_EMAIL, SERVER_PASSWORD (set), PAYSTACK_SECRET_KEY, CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET.
 const PROJECT = 'makita-935e3', WEB_KEY = 'AIzaSyAxnEkCR6sxFmhUmImmNO5N4LIDO-otsmw';
-const NETS = { mtn: 'MTN Mobile Money', vod: 'Telecel Cash', atl: 'AT Money', card: 'Card or bank' };
+// How the member paid, in words, from Paystack's own record of the payment.
+const how = tx => { const a = tx.authorization || {}; return tx.channel === 'mobile_money' ? `${a.bank || ''} Mobile Money`.trim() : tx.channel === 'card' ? `${a.brand || ''} card`.trim() : tx.channel ? tx.channel.replace(/_/g, ' ') : 'Online'; };
 const json = (body, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
 class Fail extends Error { constructor(status, message) { super(message); this.status = status; } }
 const te = new TextEncoder();
@@ -95,13 +96,12 @@ async function settle(env, fs, ref, tx) {
   return fs.transact(async t => {
     const order = await fs.get('payOrders/' + ref, t);
     if (!order) return { writes: [], result: null };
-    if (order.status === 'paid' || order.status === 'test') return { writes: [], result: order };
+    const test = tx.domain === 'test';
+    if (order.status === 'paid') return { writes: [], result: order };
     if (tx.currency !== 'GHS' || tx.amount !== order.pesewas) {
       const id = 'pay-' + ref;
       return { writes: [['payOrders/' + ref, { ...order, status: 'mismatch' }], ['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: 'high', uid: 'server', text: `Paystack ${ref}: ${tx.currency} ${tx.amount / 100} received but GHS ${order.amount} expected. Nothing was recorded` }]], result: { ...order, status: 'mismatch' } };
     }
-    // Test keys move no real money, so the ledger is left alone.
-    if (tx.domain === 'test') { const o = { ...order, status: 'test' }; return { writes: [['payOrders/' + ref, o]], result: o }; }
     const [counter, fund, u] = await fs.getMany(['meta/counter', 'meta/fund', 'users/' + order.memberId], t);
     const old = await fs.query('payments', { userId: order.memberId }, t);
     if (!u) { // deleted before the money arrived
@@ -111,28 +111,27 @@ async function settle(env, fs, ref, tx) {
     const paid = new Set(old.filter(p => !p.void).map(p => p.month)), fresh = order.months.filter(m => !paid.has(m)), twice = order.months.filter(m => paid.has(m));
     const writes = [], next = (counter?.next ?? 1000) + (fresh.length ? 1 : 0), receipt = fresh.length ? 'ERP-' + next : '', name = u?.name || order.name;
     const rows = fresh.map(month => { const n = old.filter(p => p.month === month).length;
-      return { id: `${order.memberId}_${month}${n ? '_' + (n + 1) : ''}`, userId: order.memberId, name, month, amount: order.each, date: today(), method: 'Paystack · ' + NETS[order.provider], note: ref, receipt, by: order.by, byName: 'Paystack online', void: false, paystackRef: ref }; });
+      return { id: `${order.memberId}_${month}${n ? '_' + (n + 1) : ''}`, userId: order.memberId, name, month, amount: order.each, date: today(), method: `Paystack${test ? ' TEST' : ''} · ${how(tx)}`, note: ref, receipt, by: order.by, byName: 'Paystack online', void: false, paystackRef: ref, ...(test ? { test: true } : {}) }; });
     rows.forEach(r => writes.push(['payments/' + r.id, r]));
     if (fresh.length) { writes.push(['meta/counter', { next }]); if (fund) writes.push(['meta/fund', { col: Math.round((fund.col + order.each * fresh.length) * 100) / 100, sp: fund.sp }]); }
     const at = new Date().toISOString();
-    writes.push(['log/pay-' + ref, { id: 'pay-' + ref, t: at, by: 'Paystack', uid: 'server', text: `${receipt || 'No receipt'}: ${name} paid ${fresh.length} month(s) online (${ref})` }]);
-    if (twice.length) writes.push(['sec/pay-' + ref, { id: 'pay-' + ref, t: at, type: 'Payment', sev: 'high', uid: 'server', text: `Refund due to ${name}: ${twice.join(', ')} already paid when Paystack ${ref} arrived (GHS ${order.each * twice.length})` }]);
-    const o = { ...order, status: 'paid', receipt, twice, paidAt: at };
+    writes.push(['log/pay-' + ref, { id: 'pay-' + ref, t: at, by: 'Paystack', uid: 'server', text: `${receipt || 'No receipt'}: ${name} paid ${fresh.length} month(s) online${test ? ', test payment' : ''} (${ref})` }]);
+    if (twice.length && !test) writes.push(['sec/pay-' + ref, { id: 'pay-' + ref, t: at, type: 'Payment', sev: 'high', uid: 'server', text: `Refund due to ${name}: ${twice.join(', ')} already paid when Paystack ${ref} arrived (GHS ${order.each * twice.length})` }]);
+    const o = { ...order, status: 'paid', receipt, twice: test ? [] : twice, paidAt: at, ...(test ? { test: true } : {}) };
     writes.push(['payOrders/' + ref, o]);
     return { writes, result: { ...o, rows } };
   });
 }
-const DEAD = ['failed', 'reversed'], message = { pay_offline: 'Approve the payment on your phone.', pending: 'Waiting for your network. This can take a minute.', ongoing: 'Waiting for you to approve the payment.', processing: 'Waiting for your network.', queued: 'Waiting for your network.', abandoned: 'Not paid yet. Finish on the Paystack page.' };
+const DEAD = ['failed', 'reversed'], message = { abandoned: 'The payment was not finished.', pending: 'Waiting for your network. This can take a minute.' };
 async function check(env, fs, order) {
-  if (['paid', 'test', 'mismatch'].includes(order.status)) return order;
+  if (['paid', 'mismatch'].includes(order.status)) return order;
   const tx = await paystack(env, '/transaction/verify/' + encodeURIComponent(order.ref));
   if (tx.status === 'success') return settle(env, fs, order.ref, tx);
   const old = Date.now() - new Date(order.t) > 864e5;
   if (DEAD.includes(tx.status) || old) { const o = { ...order, status: 'closed', message: tx.gateway_response || '' }; await fs.commit([['payOrders/' + order.ref, o]]); return o; }
   return { ...order, live: tx.status };
 }
-const view = o => o.status === 'paid' ? { status: 'success', memberId: o.memberId, months: o.months, receipt: o.receipt, twice: o.twice || [], rows: o.rows || [], reference: o.ref }
-  : o.status === 'test' ? { status: 'success', test: true, memberId: o.memberId, reference: o.ref }
+const view = o => o.status === 'paid' ? { status: 'success', memberId: o.memberId, months: o.months, receipt: o.receipt, twice: o.twice || [], test: !!o.test, reference: o.ref }
   : o.status === 'closed' ? { status: 'failed', message: o.message || 'The payment was not completed. No money was recorded.' }
   : o.status === 'mismatch' ? { status: 'failed', message: 'The amount received was different from the amount due. Give the Treasurer this reference: ' + o.ref }
   : { status: o.live || 'pending', message: message[o.live] || message.pending, reference: o.ref };
@@ -151,28 +150,23 @@ async function pay(req, env, fs, path) {
   const own = o => { if (!o || (o.memberId !== me.id && !me.recorder)) throw new Fail(404, 'Payment not found'); return o; };
   if (path === 'pay/status') return json(view(await check(env, fs, own(await fs.get('payOrders/' + cleanRef(new URL(req.url).searchParams.get('ref')))))));
   const b = await req.json().catch(() => ({}));
-  if (path === 'pay/otp') {
-    const o = own(await fs.get('payOrders/' + cleanRef(b.reference)));
-    const d = await paystack(env, '/charge/submit_otp', { otp: String(b.otp || '').slice(0, 20), reference: o.ref });
-    return json(d.status === 'success' ? view(await check(env, fs, o)) : { status: d.status, message: d.display_text || message[d.status] || d.message, reference: o.ref });
-  }
   if (path === 'pay/sweep') { // finish payments whose owner closed the app before the answer came
-    const list = await fs.query('payOrders', me.recorder ? { status: 'pending' } : { status: 'pending', memberId: me.id }, null, 15); let done = 0;
+    // 'test' orders come from the first version, which did not record test payments.
+    const mine = me.recorder ? {} : { memberId: me.id }, open = env.PAYSTACK_SECRET_KEY.startsWith('sk_test') ? ['pending', 'test'] : ['pending'];
+    const list = (await Promise.all(open.map(status => fs.query('payOrders', { status, ...mine }, null, 15)))).flat(); let done = 0;
     for (const o of list) try { if ((await check(env, fs, o)).status === 'paid') done++; } catch (e) { console.error(e.message); }
     return json({ done });
   }
   if (path !== 'pay') throw new Fail(404, 'Not found');
-  const id = String(b.memberId || ''), provider = String(b.provider || ''), phone = String(b.phone || '');
+  const id = String(b.memberId || '');
   if (id !== me.id && !me.recorder) throw new Fail(403, 'You can only pay your own dues');
-  if (!Object.hasOwn(NETS, provider)) throw new Fail(400, 'Choose a payment method');
-  if (provider !== 'card' && !/^0\d{9}$/.test(phone)) throw new Fail(400, 'Enter a 10-digit number starting with 0');
-  if (!/^[\w-]{1,60}$/.test(id) || !limit('pay:' + me.uid, 8, 600000)) throw new Fail(429, 'Too many attempts. Wait a few minutes and try again');
+  if (!/^[\w-]{1,60}$/.test(id) || !limit('pay:' + me.uid, me.recorder ? 60 : 8, 600000)) throw new Fail(429, 'Too many attempts. Wait a few minutes and try again');
   const [u, waiting, paid] = await Promise.all([fs.get('users/' + id), fs.query('payOrders', { status: 'pending', memberId: id }), fs.query('payments', { userId: id })]);
   if (!u || !u.contributes || u.active === false) throw new Fail(400, 'This account does not pay dues');
   for (const o of waiting) { // never charge twice while an earlier prompt is still open
     const s = await check(env, fs, o);
     if (s.status === 'paid') return json(view(s));
-    if (s.status === 'pending' && s.live !== 'abandoned' && Date.now() - new Date(o.t) < 300000) throw new Fail(409, 'A payment is already waiting for approval. Approve it, or try again in 5 minutes');
+    if (s.status === 'pending' && s.live !== 'abandoned' && Date.now() - new Date(o.t) < 300000) throw new Fail(409, 'A payment is still waiting for approval. Approve it on the phone, or try again in 5 minutes');
   }
   const now = monthIdx(today().slice(0, 7)), from = Math.max(monthIdx(me.settings.startMonth), monthIdx(u.joined)), done = new Set(paid.filter(p => !p.void).map(p => p.month));
   const months = [...new Set((Array.isArray(b.months) ? b.months : []).map(String))].sort();
@@ -180,17 +174,15 @@ async function pay(req, env, fs, path) {
   if (months.some(m => done.has(m))) throw new Fail(409, 'One of these months is already paid. Close this and open it again');
   const each = Number(me.settings.amount), pesewas = Math.round(each * 100) * months.length, ref = 'erepaw-' + rand(12);
   if (!(pesewas > 0)) throw new Fail(400, 'The monthly amount is not set');
-  const order = { ref, memberId: id, name: u.name, months, each, amount: pesewas / 100, pesewas, provider, by: me.id, uid: me.uid, status: 'pending', t: new Date().toISOString() };
+  const order = { ref, memberId: id, name: u.name, months, each, amount: pesewas / 100, pesewas, by: me.id, uid: me.uid, status: 'pending', t: new Date().toISOString() };
   await fs.commit([['payOrders/' + ref, order]]);
   const origin = new URL(req.url).origin;
   // Paystack needs an email address. Members have none, so a placeholder on this site is used.
-  const base = { email: `member-${id}@${new URL(origin).hostname === 'localhost' ? 'erepaw.pages.dev' : new URL(origin).hostname}`, amount: pesewas, currency: 'GHS', reference: ref, metadata: { memberId: id, months: months.join(', ') } };
+  const site = new URL(origin).hostname, email = `${(u.username || id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'member'}@${/\./.test(site) ? site : 'erepaw.pages.dev'}`;
+  const field = (display_name, value) => ({ display_name, variable_name: display_name.toLowerCase().replace(/ /g, '_'), value });
   try {
-    if (provider === 'card') { const d = await paystack(env, '/transaction/initialize', { ...base, amount: String(pesewas), channels: ['card', 'bank'], callback_url: origin + '/paid.html' }); return json({ status: 'open_url', url: d.authorization_url, reference: ref, message: 'Pay on the Paystack page, then come back here.' }); }
-    const d = await paystack(env, '/charge', { ...base, mobile_money: { phone, provider } });
-    if (d.status === 'success') return json(view(await check(env, fs, order)));
-    if (d.status === 'failed') throw new Fail(402, d.gateway_response || d.message || 'The payment failed');
-    return json({ status: d.status, message: d.display_text || message[d.status] || message.pending, reference: ref });
+    const d = await paystack(env, '/transaction/initialize', { email, amount: String(pesewas), currency: 'GHS', reference: ref, callback_url: origin + '/', metadata: { memberId: id, custom_fields: [field('Member', u.name), field('Months', months.join(', '))] } });
+    return json({ status: 'open', access: d.access_code, url: d.authorization_url, reference: ref, amount: order.amount });
   } catch (e) { if (e instanceof Fail) await fs.commit([['payOrders/' + ref, { ...order, status: 'closed', message: e.message }]]); throw e; }
 }
 const cleanRef = r => { if (!/^erepaw-[0-9a-f]{24}$/.test(r || '')) throw new Fail(404, 'Payment not found'); return r; };

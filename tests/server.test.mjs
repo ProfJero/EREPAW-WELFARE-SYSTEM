@@ -14,9 +14,10 @@ const env = { SERVER_EMAIL: 'server@erepaw.invalid', SERVER_PASSWORD: 'Passw0rd!
 const call = async (u, path, body, o = {}) => { const r = await handle(new Request('https://erepaw.pages.dev/api/' + path, { method: body ? 'POST' : 'GET', body: body && (body instanceof Uint8Array ? body : JSON.stringify(body)), ...o, headers: { ...(u ? { Authorization: 'Bearer ' + await u.user.getIdToken() } : {}), ...o.headers } }), o.env || env); return { s: r.status, ...(r.headers.get('content-type') === 'image/jpeg' ? { image: true } : await r.json()) }; };
 const hook = ref => { const raw = JSON.stringify({ event: 'charge.success', data: { reference: ref } }); return [raw, createHmac('sha512', KEY).update(raw).digest('hex')]; };
 const webhook = async (raw, sig) => (await handle(new Request('https://erepaw.pages.dev/api/pay/webhook', { method: 'POST', body: raw, headers: { 'x-paystack-signature': sig } }), env)).status;
+const serverUser = () => who('server@erepaw.invalid');
 let owner, a, b, treas; const Y = new Date().getUTCFullYear(), M = k => `${Y}-${k}`;
 const paid = id => getDocs(query(c(owner, 'payments'), where('userId', '==', id))).then(s => s.docs.map(x => x.data()));
-const buy = (u, id, months, more) => call(u, 'pay', { memberId: id, months, provider: 'mtn', phone: '0241234567', ...more });
+const buy = (u, id, months, more) => call(u, 'pay', { memberId: id, months, ...more });
 
 before(async () => {
   await makeServer(); owner = await who('tprincenana@gmail.com', true);
@@ -33,31 +34,43 @@ test('config shows what is set up, never the keys', async () => {
   assert.deepEqual(await call(null, 'config'), { s: 200, server: true, pay: true, test: false, photos: true });
   assert.deepEqual(await call(null, 'config', null, { env: {} }), { s: 200, server: false, pay: false, test: false, photos: false });
 });
-test('mobile money: price set by the server, saved once however often it is reported', async () => {
+test('payment: price set by the server, saved once however often it is reported', async () => {
   assert.equal((await buy(null, 'sa1', [M('01')])).s, 401); assert.equal((await buy(a, 'sb1', [M('01')])).s, 403);
-  assert.equal((await buy(a, 'sa1', [`${Y + 3}-01`])).s, 400); assert.equal((await buy(a, 'sa1', [M('01')], { phone: '12' })).s, 400);
-  const r = await buy(a, 'sa1', [M('01'), M('02')]); assert.equal(r.status, 'pay_offline'); assert.equal(F.tx[r.reference].amount, 10000);
-  assert.equal((await buy(a, 'sa1', [M('03')])).s, 409);
-  assert.equal((await call(a, 'pay/status?ref=' + r.reference)).status, 'pay_offline'); assert.equal((await call(b, 'pay/status?ref=' + r.reference)).s, 404); assert.equal((await paid('sa1')).length, 0);
+  assert.equal((await buy(a, 'sa1', [`${Y + 3}-01`])).s, 400); assert.equal((await buy(a, 'sa1', [])).s, 400);
+  const r = await buy(a, 'sa1', [M('01'), M('02')]); assert.equal(r.status, 'open'); assert.ok(r.access); assert.equal(r.amount, 100); assert.equal(F.tx[r.reference].amount, 10000); assert.match(F.tx[r.reference].email, /^[\w-]+@erepaw\.pages\.dev$/);
+  F.tx[r.reference].status = 'ongoing'; assert.equal((await buy(a, 'sa1', [M('03')])).s, 409, 'never two at once');
+  assert.equal((await call(a, 'pay/status?ref=' + r.reference)).status, 'ongoing'); assert.equal((await call(b, 'pay/status?ref=' + r.reference)).s, 404); assert.equal((await paid('sa1')).length, 0);
   F.tx[r.reference].status = 'success'; const [raw, sig] = hook(r.reference);
   assert.equal(await webhook(raw, 'bad'), 401); assert.equal((await paid('sa1')).length, 0);
   const all = await Promise.all([webhook(raw, sig), webhook(raw, sig), call(a, 'pay/status?ref=' + r.reference)]); assert.equal(all[2].status, 'success');
-  const p = await paid('sa1'); assert.equal(p.length, 2); assert.equal(new Set(p.map(x => x.receipt)).size, 1); assert.equal(p[0].amount, 50);
+  const p = await paid('sa1'); assert.equal(p.length, 2); assert.equal(new Set(p.map(x => x.receipt)).size, 1); assert.equal(p[0].amount, 50); assert.equal(p[0].method, 'Paystack · MTN Mobile Money'); assert.equal(p[0].test, undefined);
   assert.equal((await getDoc(d(owner, 'meta/fund'))).data().col, 100); assert.equal((await getDoc(d(owner, 'meta/counter'))).data().next, 2001);
   assert.equal((await buy(a, 'sa1', [M('01')])).s, 409);
 });
-test('wrong amount, test keys and failures record nothing', async () => {
+test('wrong amount, refusals and failures record nothing', async () => {
   const r = await buy(b, 'sb1', [M('01')]); Object.assign(F.tx[r.reference], { status: 'success', amount: 100 }); assert.equal((await call(b, 'pay/status?ref=' + r.reference)).status, 'failed');
-  const t = await buy(b, 'sb1', [M('01')]); Object.assign(F.tx[t.reference], { status: 'success', domain: 'test' }); assert.equal((await call(b, 'pay/status?ref=' + t.reference)).test, true);
-  assert.match((await buy(b, 'sb1', [M('01')], { phone: '0000000000' })).message, /not registered/); assert.equal((await paid('sb1')).length, 0);
+  const f = await buy(b, 'sb1', [M('01')]); F.tx[f.reference].status = 'failed'; assert.equal((await call(b, 'pay/status?ref=' + f.reference)).status, 'failed');
+  fakes.refuse = 'Currency not supported by merchant'; assert.match((await buy(b, 'sb1', [M('01')])).message, /Currency not supported/); fakes.refuse = '';
+  assert.equal((await paid('sb1')).length, 0);
 });
-test('code step, card page, sweep, and a month already paid in cash', async () => {
-  const o = await buy(b, 'sb1', [M('01')], { provider: 'vod' }); assert.equal(o.status, 'send_otp'); assert.equal((await call(b, 'pay/otp', { reference: o.reference, otp: '1' })).status, 'send_otp');
-  assert.equal((await call(b, 'pay/otp', { reference: o.reference, otp: '123456' })).status, 'success');
-  const k = await call(treas, 'pay', { memberId: 'sb1', months: [M('02'), M('03')], provider: 'card' }); assert.equal(k.status, 'open_url');
+test('test keys: payment is saved, marked as a test, and earlier test orders are recovered', async () => {
+  const K = 'sk_test_fake', T = fakes(5189, K), o = { env: { ...env, PAYSTACK_SECRET_KEY: K, PAYSTACK_URL: 'http://127.0.0.1:5189' } };
+  try {
+    assert.equal((await call(null, 'config', null, o)).test, true);
+    const r = await call(a, 'pay', { memberId: 'sa1', months: [M('07')] }, o); T.tx[r.reference].status = 'success';
+    const s = await call(a, 'pay/status?ref=' + r.reference, null, o); assert.equal(s.test, true); assert.ok(s.receipt);
+    const x = (await paid('sa1')).find(p => p.month === M('07')); assert.equal(x.test, true); assert.match(x.method, /^Paystack TEST/);
+    const q = await call(a, 'pay', { memberId: 'sa1', months: [M('08')] }, o); T.tx[q.reference].status = 'success';
+    const ord = { ref: q.reference, memberId: 'sa1', name: 'N', months: [M('08')], each: 50, amount: 50, pesewas: 5000, provider: 'mtn', by: 'sa1', status: 'test', t: new Date().toISOString() };
+    await setDoc(d(await serverUser(), 'payOrders/' + q.reference), ord);
+    assert.equal((await call(a, 'pay/sweep', {}, o)).done, 1); assert.ok((await paid('sa1')).some(p => p.month === M('08') && p.test));
+  } finally { T.close(); }
+});
+test('sweep by the treasurer, and a month already paid in cash', async () => {
+  const k = await buy(treas, 'sb1', [M('02'), M('03')]); assert.equal(k.status, 'open');
   await setDoc(d(owner, 'payments/sb1_' + M('02')), { id: 'sb1_' + M('02'), userId: 'sb1', month: M('02'), amount: 50, void: false });
   F.tx[k.reference].status = 'success'; assert.equal((await call(b, 'pay/sweep', {})).done, 1);
-  const p = await paid('sb1'); assert.equal(p.length, 3); const s = (await call(b, 'pay/status?ref=' + k.reference)); assert.deepEqual(s.twice, [M('02')]);
+  const p = await paid('sb1'); assert.equal(p.length, 2); const s = (await call(b, 'pay/status?ref=' + k.reference)); assert.deepEqual(s.twice, [M('02')]);
   assert.match((await getDoc(d(owner, 'sec/pay-' + k.reference))).data().text, /Refund due/);
 });
 test('two-step sign-in is enforced by the server and the rules', async () => {
