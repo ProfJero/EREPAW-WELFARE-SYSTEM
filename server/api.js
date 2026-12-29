@@ -138,7 +138,12 @@ async function settle(env, fs, ref, tx) {
 const DEAD = ['failed', 'reversed'], message = { abandoned: 'The payment was not finished.', pending: 'Waiting for your network. This can take a minute.' };
 async function check(env, fs, order) {
   if (['paid', 'mismatch'].includes(order.status)) return order;
-  const tx = await paystack(env, '/transaction/verify/' + encodeURIComponent(order.ref));
+  let tx;
+  try { tx = await paystack(env, '/transaction/verify/' + encodeURIComponent(order.ref)); }
+  catch (e) { // unknown to Paystack: started with another key (test, then live), so it must not block new payments
+    if (!/not found/i.test(e.message)) throw e;
+    tx = { status: Date.now() - new Date(order.t) > 120000 ? 'failed' : 'abandoned' };
+  }
   if (tx.status === 'success') return settle(env, fs, order.ref, tx);
   const old = Date.now() - new Date(order.t) > 864e5;
   if (DEAD.includes(tx.status) || old) { const o = { ...order, status: 'closed', message: tx.gateway_response || '' }; await fs.commit([['payOrders/' + order.ref, o]]); return o; }

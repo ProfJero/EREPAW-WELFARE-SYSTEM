@@ -76,6 +76,15 @@ test('different members paying at the same moment each get their own receipt', a
   assert.notEqual(rs[0].receipt, rs[2].receipt); assert.deepEqual([rs[1], rs[3]], [200, 200]);
   assert.equal((await getDoc(d(owner, 'meta/fund'))).data().col, f0 + 150); assert.equal((await getDoc(d(owner, 'meta/counter'))).data().next, n0 + 2);
 });
+test('switching from the test key to the live key: unfinished test payments do not block real ones', async () => {
+  const K = 'sk_test_fake', T = fakes(5188, K), o = { env: { ...env, PAYSTACK_SECRET_KEY: K, PAYSTACK_URL: 'http://127.0.0.1:5188' } }, su = await serverUser();
+  try {
+    const t = await call(b, 'pay', { memberId: 'sb1', months: [M('09')] }, o); T.tx[t.reference].status = 'ongoing';
+    const l = await buy(b, 'sb1', [M('09')]); assert.equal(l.status, 'open'); assert.ok(F.tx[l.reference]);
+    await updateDoc(d(su, 'payOrders/' + t.reference), { t: new Date(Date.now() - 3e5).toISOString() });
+    await call(b, 'pay/sweep', {}); assert.equal((await getDoc(d(su, 'payOrders/' + t.reference))).data().status, 'closed');
+  } finally { T.close(); }
+});
 test('sweep by the treasurer, and a month already paid in cash', async () => {
   const k = await buy(treas, 'sb1', [M('02'), M('03')]); assert.equal(k.status, 'open');
   await setDoc(d(owner, 'payments/sb1_' + M('02')), { id: 'sb1_' + M('02'), userId: 'sb1', month: M('02'), amount: 50, void: false });
