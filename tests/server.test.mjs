@@ -111,6 +111,12 @@ test('payouts to mobile money: approved requests only, once, and never without t
   await req('w3', { userId: 'st1' }); assert.equal((await go('w3', { phone: '0249999999' })).s, 403, 'own request only to the approved number'); await req('w4', { amount: 5000 }); assert.equal((await go('w4')).s, 409);
   assert.equal(Object.keys(F.tr).length, 1);
 });
+test('only the admin can turn off the Paystack transfer code, with the code Paystack sends', async () => {
+  const go = (u, b) => call(u, 'payout/otp', { mode: 'live', ...b });
+  for (const u of [a, treas]) assert.equal((await go(u, { step: 'ask' })).s, 403); assert.equal((await go(null, { step: 'ask' })).s, 401);
+  assert.equal((await go(owner, { step: 'ask', mode: 'test' })).s, 400, 'no test key here'); assert.equal((await go(owner, { step: 'ask' })).ok, true); assert.match((await go(owner, { step: 'off', code: '111111' })).message, /Invalid OTP/);
+  assert.equal((await go(owner, { step: 'off', code: '' })).s, 400); assert.equal((await go(owner, { step: 'off', code: '928783' })).ok, true); assert.equal(fakes.otpOff, KEY); assert.equal((await go(owner, { step: 'on' })).ok, true); assert.equal(fakes.otpOff, '');
+});
 test('payouts that fail, wait or lose their answer', async () => {
   const { handle: fresh } = await import('../server/api.js?again'), e = { ...env, PAYOUT_KEY: 'k' }, hit = async (path, b) => { const x = await fresh(new Request('https://erepaw.pages.dev/api/' + path, { method: b ? 'POST' : 'GET', body: b && JSON.stringify({ net: 'mtn', phone: '0241234567', ...b }), headers: { Authorization: 'Bearer ' + await treas.user.getIdToken(), 'X-Payout-Key': 'k' } }), e); return { s: x.status, ...await x.json() }; };
   const get = id => getDoc(d(owner, 'requests/' + id)).then(x => x.data()), sp = () => getDoc(d(owner, 'meta/fund')).then(x => x.data().sp), s0 = await sp();

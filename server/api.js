@@ -252,6 +252,18 @@ async function checkPayout(env, fs, p) {
   catch (e) { if (!/not found/i.test(e.message)) throw e; if (Date.now() - new Date(p.t) < 120000) return 'pending'; tx = { status: 'not_found' }; }
   return await closePayout(fs, p.ref, tx) || tx.status;
 }
+// Paystack's own code for every transfer. Turning it off is approved with one last code that Paystack sends to the business owner.
+async function transferCode(req, env, fs) {
+  const me = await member(req, fs); if (!me.admin) throw new Fail(403, 'Only the admin can change this');
+  const b = await req.json().catch(() => ({})), mode = String(b.mode), code = String(b.code || '').trim();
+  if (req.method !== 'POST' || !['test', 'live'].includes(mode) || !['ask', 'off', 'on'].includes(b.step)) throw new Fail(400, 'Choose test or live');
+  if (!keys(env)[mode]) throw new Fail(400, `The ${mode} Paystack key is not set`);
+  if (b.step === 'off' && !/^\d{4,10}$/.test(code)) throw new Fail(400, 'Enter the code Paystack sent');
+  if (!limit('otp:' + me.uid, 12, 900000)) throw new Fail(429, 'Too many tries. Wait 15 minutes');
+  await paystack(env, mode, { ask: '/transfer/disable_otp', off: '/transfer/disable_otp_finalize', on: '/transfer/enable_otp' }[b.step], b.step === 'off' ? { otp: code } : {});
+  if (b.step !== 'ask') { const id = 'otp-' + rand(8); await fs.commit([['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: b.step === 'off' ? 'high' : 'low', uid: 'server', text: `Admin turned Paystack's transfer code ${b.step} (${mode} mode)` }]]); }
+  return json({ ok: true });
+}
 async function payout(req, env, fs, path) {
   const me = await member(req, fs), user = await fs.get('users/' + me.id);
   if (me.login.role !== 'executive' || user?.active === false || (user?.title || '').trim().toLowerCase() !== 'treasurer') throw new Fail(403, 'Only the Treasurer can pay a welfare request');
@@ -373,6 +385,7 @@ export async function handle(req, env) {
     if (path === 'event') return await event(req, fs);
     if (path === 'tfa') return await twoStep(req, fs);
     if (path === 'photo') return await photo(req, env, fs);
+    if (path === 'payout/otp') return await transferCode(req, env, fs);
     if (path === 'payout' || path === 'payout/status') return await payout(req, env, fs, path);
     if (path === 'pay' || path.startsWith('pay/')) return await pay(req, env, fs, path);
     throw new Fail(404, 'Not found');

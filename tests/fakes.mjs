@@ -14,6 +14,9 @@ export function fakes(port, key) {
       return out({ status: true, data: { authorization_url: 'https://checkout.paystack.com/' + b.reference, access_code: b.reference, reference: b.reference } }); }
     if (u.pathname === '/bank/resolve') return u.searchParams.get('account_number') === '0241234567' ? out({ status: true, data: { account_name: 'KOFI ASANTE' } }) : out({ status: false, message: 'Could not resolve account name' }, 422);
     if (u.pathname === '/transferrecipient') return b.account_number === '0240000000' ? out({ status: false, message: 'Invalid number' }, 400) : out({ status: true, data: { recipient_code: 'RCP_' + b.bank_code + b.account_number } });
+    if (u.pathname === '/transfer/disable_otp') return out({ status: true, message: 'OTP has been sent' });
+    if (u.pathname === '/transfer/disable_otp_finalize') { if (b.otp !== '928783') return out({ status: false, message: 'Invalid OTP' }, 400); fakes.otpOff = used; return out({ status: true, message: 'OTP requirement for transfers has been disabled' }); }
+    if (u.pathname === '/transfer/enable_otp') { fakes.otpOff = ''; return out({ status: true, message: 'OTP enabled' }); }
     if (u.pathname === '/transfer') { if (fakes.noTransfer) return out({ status: false, message: 'Your balance is not enough to fulfil this request' }, 400);
       tr[b.reference] = { reference: b.reference, amount: b.amount, status: fakes.transfer || 'success', recipient: b.recipient }; if (fakes.lost) return out({ status: false, message: 'Gateway timeout' }, 504); return out({ status: true, data: tr[b.reference] }); }
     if (u.pathname.startsWith('/transfer/verify/')) { const t = tr[u.pathname.split('/').pop()]; return t ? out({ status: true, data: t }) : out({ status: false, message: 'Transfer not found' }, 404); }
