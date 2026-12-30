@@ -34,8 +34,8 @@ before(async () => {
 after(() => F.close());
 
 test('config shows what is set up, never the keys', async () => {
-  assert.deepEqual(await call(null, 'config'), { s: 200, server: true, pay: true, test: false, photos: true });
-  assert.deepEqual(await call(null, 'config', null, { env: {} }), { s: 200, server: false, pay: false, test: false, photos: false });
+  assert.deepEqual(await call(null, 'config'), { s: 200, server: true, pay: true, live: true, testKey: false, test: false, payouts: false, photos: true });
+  assert.deepEqual(await call(null, 'config', null, { env: {} }), { s: 200, server: false, pay: false, live: false, testKey: false, test: false, payouts: false, photos: false });
 });
 test('payment: price set by the server, saved once however often it is reported', async () => {
   assert.equal((await buy(null, 'sa1', [M('01')])).s, 401); assert.equal((await buy(a, 'sb1', [M('01')])).s, 403);
@@ -56,17 +56,13 @@ test('wrong amount, refusals and failures record nothing', async () => {
   fakes.refuse = 'Currency not supported by merchant'; assert.match((await buy(b, 'sb1', [M('01')])).message, /Currency not supported/); fakes.refuse = '';
   assert.equal((await paid('sb1')).length, 0);
 });
-test('test keys: payment is saved, marked as a test, and earlier test orders are recovered', async () => {
+test('test keys: payment is saved, marked as a test, and marked as such in every record', async () => {
   const K = 'sk_test_fake', T = fakes(5189, K), o = { env: { ...env, PAYSTACK_SECRET_KEY: K, PAYSTACK_URL: 'http://127.0.0.1:5189' } };
   try {
     assert.equal((await call(null, 'config', null, o)).test, true);
     const r = await call(a, 'pay', { memberId: 'sa1', months: [M('07')] }, o); T.tx[r.reference].status = 'success';
     const s = await call(a, 'pay/status?ref=' + r.reference, null, o); assert.equal(s.test, true); assert.ok(s.receipt);
     const x = (await paid('sa1')).find(p => p.month === M('07')); assert.equal(x.test, true); assert.match(x.method, /^Paystack TEST/);
-    const q = await call(a, 'pay', { memberId: 'sa1', months: [M('08')] }, o); Object.assign(T.tx[q.reference], { status: 'success', amount: 5000 });
-    const ord = { ref: q.reference, memberId: 'sa1', name: 'N', months: [M('08')], each: 50, amount: 50, pesewas: 5000, provider: 'mtn', by: 'sa1', status: 'test', t: new Date().toISOString() };
-    await setDoc(d(await serverUser(), 'payOrders/' + q.reference), ord);
-    assert.equal((await call(a, 'pay/sweep', {}, o)).done, 1); assert.ok((await paid('sa1')).some(p => p.month === M('08') && p.test));
   } finally { T.close(); }
 });
 test('different members paying at the same moment each get their own receipt', async () => {
@@ -75,6 +71,51 @@ test('different members paying at the same moment each get their own receipt', a
   const rs = await Promise.all([x, x, y, y].map((r, i) => i % 2 ? webhook(...hook(r.reference)) : call(r === x ? a : treas, 'pay/status?ref=' + r.reference)));
   assert.notEqual(rs[0].receipt, rs[2].receipt); assert.deepEqual([rs[1], rs[3]], [200, 200]);
   assert.equal((await getDoc(d(owner, 'meta/fund'))).data().col, f0 + 150); assert.equal((await getDoc(d(owner, 'meta/counter'))).data().next, n0 + 2);
+});
+test('both keys: staff can test while members pay for real', async () => {
+  const K = 'sk_test_fake', T = fakes(5187, K), two = { ...env, PAYSTACK_TEST_SECRET_KEY: K };
+  // one address serves both keys here, so send each key to its own stand-in
+  const f0 = globalThis.fetch; globalThis.fetch = (u, q) => q?.headers?.Authorization === 'Bearer ' + K ? f0(String(u).replace(':5190', ':5187'), q) : f0(u, q); const o = { env: two };
+  try {
+    const cf = await call(null, 'config', null, o); assert.deepEqual([cf.live, cf.testKey, cf.test], [true, true, false]);
+    const l0 = await call(treas, 'pay', { memberId: 'st1', months: [M('03')] }, o); assert.ok(F.tx[l0.reference], 'live until switched on'); F.tx[l0.reference].status = 'failed';
+    await updateDoc(d(owner, 'meta/settings'), { payTest: true });
+    const t = await call(treas, 'pay', { memberId: 'st1', months: [M('03')] }, o), m = await call(a, 'pay', { memberId: 'sa1', months: [M('03')] }, o); assert.ok(T.tx[t.reference]); assert.ok(F.tx[m.reference], 'members stay live'); F.tx[m.reference].status = 'failed';
+    await updateDoc(d(owner, 'meta/settings'), { payTest: false });
+    T.tx[t.reference].status = 'success'; const raw = JSON.stringify({ event: 'charge.success', data: { reference: t.reference } }), sig = createHmac('sha512', K).update(raw).digest('hex');
+    assert.equal((await handle(new Request('https://erepaw.pages.dev/api/pay/webhook', { method: 'POST', body: raw, headers: { 'x-paystack-signature': sig } }), two)).status, 200);
+    assert.equal((await paid('st1')).find(p => p.month === M('03')).test, true);
+  } finally { globalThis.fetch = f0; T.close(); }
+});
+test('registered mobile money name', async () => {
+  assert.equal((await call(null, 'pay/name?number=0241234567&net=mtn')).s, 401); assert.equal((await call(a, 'pay/name?number=0241234567&net=mtn')).name, 'KOFI ASANTE');
+  assert.equal((await call(a, 'pay/name?number=0249999999&net=mtn')).s, 502); assert.equal((await call(a, 'pay/name?number=1&net=mtn')).s, 400);
+});
+test('payouts to mobile money: approved requests only, once, and never without the key', async () => {
+  const o = k => ({ env: { ...env, PAYOUT_KEY: 'open sesame' }, headers: { 'X-Payout-Key': k ?? 'open sesame' } }), send = (u, id, more = {}, k) => call(u, 'payout', { requestId: id, net: 'mtn', phone: '0241234567', ...more }, o(k));
+  const [e1, e2] = [{ id: 'x1', name: 'X1' }, { id: 'x2', name: 'X2' }], req = (id, more) => setDoc(d(owner, 'requests/' + id), { id, userId: 'sa1', type: 'Medical', amount: 60, phone: '0241234567', net: 'mtn', momoName: 'KOFI', note: '', proof: '', status: 'approved', t: 'x', hist: [{ t: 'x', by: 'k', text: 'Submitted' }], approvals: [e1, e2], ...more });
+  const get = id => getDoc(d(owner, 'requests/' + id)).then(x => x.data()), fund = () => getDoc(d(owner, 'meta/fund')).then(x => x.data());
+  await setDoc(d(owner, 'users/st1'), { id: 'st1', name: 'Yaw', title: 'Treasurer', role: 'executive', contributes: true, active: true, joined: M('01') }); await setDoc(d(owner, 'meta/fund'), { col: 1000, sp: 0 });
+  await req('w1'); assert.equal((await call(treas, 'payout', { requestId: 'w1', net: 'mtn', phone: '0241234567' })).s, 503, 'off without PAYOUT_KEY');
+  assert.equal((await send(a, 'w1')).s, 403); assert.equal((await send(owner, 'w1')).s, 403); assert.equal((await send(treas, 'w1', {}, 'guess')).s, 403); assert.equal(Object.keys(F.tr).length, 0);
+  const all = await Promise.all([send(treas, 'w1'), send(treas, 'w1')]); assert.equal(all.filter(x => x.status === 'success').length, 1, 'two clicks, one transfer'); assert.equal(Object.keys(F.tr).length, 1);
+  let r = await get('w1'); assert.equal(r.status, 'paid'); assert.equal((await getDoc(d(owner, 'expenses/' + r.expenseId))).data().amount, 60); assert.equal((await fund()).sp, 60); assert.equal(Object.values(F.tr)[0].amount, 6000);
+  const more = { env: { ...o().env }, headers: o().headers }; const { handle: fresh } = await import('../server/api.js?fresh'); const go = async (id, b = {}) => { const x = await fresh(new Request('https://erepaw.pages.dev/api/payout', { method: 'POST', body: JSON.stringify({ requestId: id, net: 'mtn', phone: '0241234567', ...b }), headers: { Authorization: 'Bearer ' + await treas.user.getIdToken(), ...more.headers } }), more.env); return { s: x.status, ...await x.json() }; };
+  await req('w2', { approvals: [e1] }); assert.equal((await go('w2')).s, 403); await req('w2', { status: 'submitted' }); assert.equal((await go('w2')).s, 409); await req('w2', { approvals: [e1, { id: 'st1', name: 'Yaw' }] }); assert.equal((await go('w2')).s, 403);
+  await req('w3', { userId: 'st1' }); assert.equal((await go('w3', { phone: '0249999999' })).s, 403, 'own request only to the approved number'); await req('w4', { amount: 5000 }); assert.equal((await go('w4')).s, 409);
+  assert.equal(Object.keys(F.tr).length, 1);
+});
+test('payouts that fail, wait or lose their answer', async () => {
+  const { handle: fresh } = await import('../server/api.js?again'), e = { ...env, PAYOUT_KEY: 'k' }, hit = async (path, b) => { const x = await fresh(new Request('https://erepaw.pages.dev/api/' + path, { method: b ? 'POST' : 'GET', body: b && JSON.stringify({ net: 'mtn', phone: '0241234567', ...b }), headers: { Authorization: 'Bearer ' + await treas.user.getIdToken(), 'X-Payout-Key': 'k' } }), e); return { s: x.status, ...await x.json() }; };
+  const get = id => getDoc(d(owner, 'requests/' + id)).then(x => x.data()), sp = () => getDoc(d(owner, 'meta/fund')).then(x => x.data().sp), s0 = await sp();
+  await setDoc(d(owner, 'requests/v1'), { id: 'v1', userId: 'sa1', type: 'Medical', amount: 20, phone: '0241234567', net: 'mtn', status: 'approved', t: 'x', hist: [{ t: 'x', by: 'k', text: 'Submitted' }], approvals: [{ id: 'x1', name: 'A' }, { id: 'x2', name: 'B' }] });
+  assert.equal((await hit('payout', { requestId: 'v1', phone: '0240000000' })).s, 502); assert.equal((await get('v1')).payout, undefined);
+  fakes.noTransfer = true; assert.match((await hit('payout', { requestId: 'v1' })).message, /balance/); fakes.noTransfer = false; assert.equal((await get('v1')).payout, undefined);
+  fakes.lost = true; fakes.transfer = 'pending'; assert.match((await hit('payout', { requestId: 'v1' })).message, /has not confirmed/); fakes.lost = false; const p = (await get('v1')).payout; assert.ok(p.ref);
+  assert.equal((await hit('payout', { requestId: 'v1' })).s, 409, 'no second transfer while the first is unknown'); assert.equal((await hit('payout/status?request=v1')).status, 'pending'); assert.equal(await sp(), s0);
+  F.tr[p.ref].status = 'success'; const raw = JSON.stringify({ event: 'transfer.success', data: { reference: p.ref } }), sig = createHmac('sha512', KEY).update(raw).digest('hex'); assert.deepEqual(await Promise.all([webhook(raw, sig), webhook(raw, sig)]), [200, 200]);
+  assert.equal((await get('v1')).status, 'paid'); assert.equal(await sp(), s0 + 20); assert.equal((await hit('payout/status?request=v1')).status, 'success');
+  F.tr[p.ref].status = 'reversed'; assert.equal(await webhook(raw.replace('success', 'reversed'), createHmac('sha512', KEY).update(raw.replace('success', 'reversed')).digest('hex')), 200); assert.ok((await getDoc(d(owner, 'sec/' + p.ref + '-r'))).exists()); fakes.transfer = '';
 });
 test('switching from the test key to the live key: unfinished test payments do not block real ones', async () => {
   const K = 'sk_test_fake', T = fakes(5188, K), o = { env: { ...env, PAYSTACK_SECRET_KEY: K, PAYSTACK_URL: 'http://127.0.0.1:5188' } }, su = await serverUser();

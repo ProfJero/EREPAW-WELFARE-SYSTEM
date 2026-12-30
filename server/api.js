@@ -1,6 +1,6 @@
 // Server side of EREPAW, run by Cloudflare Pages Functions at /api/*.
 // Holds the secrets the browser must never see: Paystack, Cloudinary and the server's own Firebase login.
-// Secrets: SERVER_EMAIL, SERVER_PASSWORD (set), PAYSTACK_SECRET_KEY, CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET.
+// Secrets: SERVER_EMAIL, SERVER_PASSWORD (set), PAYSTACK_SECRET_KEY, PAYSTACK_TEST_SECRET_KEY, PAYOUT_KEY, CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET.
 const PROJECT = 'makita-935e3', WEB_KEY = 'AIzaSyAxnEkCR6sxFmhUmImmNO5N4LIDO-otsmw';
 // How the member paid, in words, from Paystack's own record of the payment.
 const how = tx => { const a = tx.authorization || {}; return tx.channel === 'mobile_money' ? `${a.bank || ''} Mobile Money`.trim() : tx.channel === 'card' ? `${a.brand || ''} card`.trim() : tx.channel ? tx.channel.replace(/_/g, ' ') : 'Online'; };
@@ -52,7 +52,7 @@ function store(env) {
     return j.filter(x => x.document).map(x => undo(x.document.fields));
   };
   const commit = (writes, seen) => call('commit', { writes: writes.map(([p, data, only]) => ({ update: { name: root + p, fields: fields(data) }, ...(only ? { updateMask: { fieldPaths: Object.keys(data) } } : {}),
-    ...(seen?.has(p) ? { currentDocument: seen.get(p) } : seen && p.startsWith('payments/') ? { currentDocument: { exists: false } } : {}) })) });
+    ...(seen?.has(p) ? { currentDocument: seen.get(p) } : seen && /^(payments|expenses)\//.test(p) ? { currentDocument: { exists: false } } : {}) })) });
   // All or nothing, and only if nothing that was read has changed since. Real Firestore refuses beginTransaction for
   // ordinary logins like the server's (the emulator allows it), so this works the way Google's web library does.
   async function transact(fn) {
@@ -95,8 +95,13 @@ function limit(key, max, ms) { const now = Date.now(), l = (hits.get(key) || [])
 /* ===== Paystack ===== */
 const monthIdx = k => { const [y, m] = k.split('-').map(Number); return y * 12 + m - 1; };
 const today = () => new Date().toISOString().slice(0, 10); // Ghana is on UTC all year
-async function paystack(env, path, body) {
-  const r = await fetch((env.PAYSTACK_URL || 'https://api.paystack.co') + path, { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + env.PAYSTACK_SECRET_KEY, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+// Two keys can be set at once: PAYSTACK_SECRET_KEY and PAYSTACK_TEST_SECRET_KEY. Each is recognised by its own start, so they cannot be mixed up.
+const keys = env => { const all = [env.PAYSTACK_SECRET_KEY, env.PAYSTACK_TEST_SECRET_KEY].map(k => (k || '').trim()).filter(Boolean); return { live: all.find(k => !k.startsWith('sk_test')) || '', test: all.find(k => k.startsWith('sk_test')) || '' }; };
+// Staff use the test key while the admin has test mode on. Members always use the live key when there is one.
+const modeFor = (env, me) => { const k = keys(env); return k.test && (!k.live || (me.staff && me.settings?.payTest === true)) ? 'test' : 'live'; };
+async function paystack(env, mode, path, body) {
+  const key = keys(env)[mode]; if (!key) throw new Fail(502, 'Transaction reference not found: that Paystack key is no longer set');
+  const r = await fetch((env.PAYSTACK_URL || 'https://api.paystack.co') + path, { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.status === false) throw new Fail(502, j.data?.message || j.message || 'Paystack did not accept the request');
   return j.data;
@@ -139,7 +144,7 @@ const DEAD = ['failed', 'reversed'], message = { abandoned: 'The payment was not
 async function check(env, fs, order) {
   if (['paid', 'mismatch'].includes(order.status)) return order;
   let tx;
-  try { tx = await paystack(env, '/transaction/verify/' + encodeURIComponent(order.ref)); }
+  try { tx = await paystack(env, order.mode || (keys(env).live ? 'live' : 'test'), '/transaction/verify/' + encodeURIComponent(order.ref)); }
   catch (e) { // unknown to Paystack: started with another key (test, then live), so it must not block new payments
     if (!/not found/i.test(e.message)) throw e;
     tx = { status: Date.now() - new Date(order.t) > 120000 ? 'failed' : 'abandoned' };
@@ -155,23 +160,33 @@ const view = o => o.status === 'paid' ? { status: 'success', memberId: o.memberI
   : { status: o.live || 'pending', message: message[o.live] || message.pending, reference: o.ref };
 
 async function pay(req, env, fs, path) {
-  if (!env.PAYSTACK_SECRET_KEY) throw new Fail(503, 'Online payment is not set up yet');
+  const K = keys(env); if (!K.live && !K.test) throw new Fail(503, 'Online payment is not set up yet');
   if (path === 'pay/webhook') {
-    const raw = await req.text(), key = await crypto.subtle.importKey('raw', te.encode(env.PAYSTACK_SECRET_KEY), { name: 'HMAC', hash: 'SHA-512' }, false, ['sign']);
-    if (!same(hex(await crypto.subtle.sign('HMAC', key, te.encode(raw))), req.headers.get('x-paystack-signature') || '')) throw new Fail(401, 'Bad signature');
+    const raw = await req.text(), sig = req.headers.get('x-paystack-signature') || ''; let mode = '';
+    for (const m of ['live', 'test']) if (K[m]) {
+      const key = await crypto.subtle.importKey('raw', te.encode(K[m]), { name: 'HMAC', hash: 'SHA-512' }, false, ['sign']);
+      if (same(hex(await crypto.subtle.sign('HMAC', key, te.encode(raw))), sig)) mode = m;
+    }
+    if (!mode) throw new Fail(401, 'Bad signature');
     const e = JSON.parse(raw), ref = String(e.data?.reference || '');
     // The same Paystack account may serve other sites, so unknown references are simply ignored.
-    if (e.event === 'charge.success' && /^erepaw-[0-9a-f]{24}$/.test(ref)) await settle(env, fs, ref, await paystack(env, '/transaction/verify/' + ref));
+    if (e.event === 'charge.success' && /^erepaw-[0-9a-f]{24}$/.test(ref)) await settle(env, fs, ref, await paystack(env, mode, '/transaction/verify/' + ref));
+    if (/^transfer\./.test(e.event) && /^wf-[0-9a-f]{24}$/.test(ref)) await closePayout(fs, ref, await paystack(env, mode, '/transfer/verify/' + ref));
     return json({ ok: true });
   }
   const me = await member(req, fs);
   const own = o => { if (!o || (o.memberId !== me.id && !me.recorder)) throw new Fail(404, 'Payment not found'); return o; };
   if (path === 'pay/status') return json(view(await check(env, fs, own(await fs.get('payOrders/' + cleanRef(new URL(req.url).searchParams.get('ref')))))));
+  if (path === 'pay/name') { // the registered name of a mobile money number
+    const q = new URL(req.url).searchParams, number = q.get('number') || '', bank = BANK[q.get('net')];
+    if (!/^0\d{9}$/.test(number) || !bank) throw new Fail(400, 'Check the number and network');
+    if (!limit('name:' + me.uid, 20, 600000)) throw new Fail(429, 'Too many checks. Wait a few minutes');
+    const n = await paystack(env, K.live ? 'live' : 'test', `/bank/resolve?account_number=${number}&bank_code=${bank}`); if (!n?.account_name) throw new Fail(404, 'No name found');
+    return json({ name: String(n.account_name).slice(0, 60) });
+  }
   const b = await req.json().catch(() => ({}));
   if (path === 'pay/sweep') { // finish payments whose owner closed the app before the answer came
-    // 'test' orders come from the first version, which did not record test payments.
-    const mine = me.recorder ? {} : { memberId: me.id }, open = env.PAYSTACK_SECRET_KEY.startsWith('sk_test') ? ['pending', 'test'] : ['pending'];
-    const list = (await Promise.all(open.map(status => fs.query('payOrders', { status, ...mine }, 15)))).flat(); let done = 0;
+    const list = await fs.query('payOrders', { status: 'pending', ...(me.recorder ? {} : { memberId: me.id }) }, 15); let done = 0;
     for (const o of list) try { if ((await check(env, fs, o)).status === 'paid') done++; } catch (e) { console.error(e.message); }
     return json({ done });
   }
@@ -190,20 +205,90 @@ async function pay(req, env, fs, path) {
   const months = [...new Set((Array.isArray(b.months) ? b.months : []).map(String))].sort();
   if (!months.length || months.length > 60 || months.some(m => !/^\d{4}-(0[1-9]|1[0-2])$/.test(m) || monthIdx(m) < from || monthIdx(m) > now + 12)) throw new Fail(400, 'Choose the months to pay for');
   if (months.some(m => done.has(m))) throw new Fail(409, 'One of these months is already paid. Close this and open it again');
-  const each = Number(me.settings.amount), dues = Math.round(each * 100) * months.length, pesewas = dues + FEE * 100 * months.length, ref = 'erepaw-' + rand(12);
+  const each = Number(me.settings.amount), dues = Math.round(each * 100) * months.length, mode = modeFor(env, me), pesewas = dues + FEE * 100 * months.length, ref = 'erepaw-' + rand(12);
   if (!(dues > 0)) throw new Fail(400, 'The monthly amount is not set');
-  const order = { ref, memberId: id, name: u.name, months, each, fee: FEE, amount: dues / 100, pesewas, by: me.id, uid: me.uid, status: 'pending', t: new Date().toISOString() };
+  const order = { ref, memberId: id, name: u.name, months, each, fee: FEE, amount: dues / 100, pesewas, by: me.id, uid: me.uid, mode, status: 'pending', t: new Date().toISOString() };
   await fs.commit([['payOrders/' + ref, order]]);
   const origin = new URL(req.url).origin;
   // Paystack needs an email address. Members have none, so a placeholder on this site is used.
   const site = new URL(origin).hostname, email = `${(u.username || id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'member'}@${/\./.test(site) ? site : 'erepaw.pages.dev'}`;
   const field = (display_name, value) => ({ display_name, variable_name: display_name.toLowerCase().replace(/ /g, '_'), value });
   try {
-    const d = await paystack(env, '/transaction/initialize', { email, amount: String(pesewas), currency: 'GHS', reference: ref, callback_url: origin + '/', metadata: { memberId: id, custom_fields: [field('Member', u.name), field('Months', months.join(', ')), field('Dues', `GHS ${dues / 100}`), field('Charge', `GHS ${FEE * months.length}`)] } });
+    const d = await paystack(env, mode, '/transaction/initialize', { email, amount: String(pesewas), currency: 'GHS', reference: ref, callback_url: origin + '/', metadata: { memberId: id, custom_fields: [field('Member', u.name), field('Months', months.join(', ')), field('Dues', `GHS ${dues / 100}`), field('Charge', `GHS ${FEE * months.length}`)] } });
     return json({ status: 'open', access: d.access_code, url: d.authorization_url, reference: ref });
   } catch (e) { if (e instanceof Fail) await fs.commit([['payOrders/' + ref, { ...order, status: 'closed', message: e.message }]]); throw e; }
 }
 const cleanRef = r => { if (!/^erepaw-[0-9a-f]{24}$/.test(r || '')) throw new Fail(404, 'Payment not found'); return r; };
+
+/* ===== welfare payouts to mobile money (Paystack transfers). Off until PAYOUT_KEY is set.
+   The page only asks: who may pay, how much and to whom are all decided here from the saved request. ===== */
+const BANK = { mtn: 'MTN', vod: 'VOD', atl: 'ATL' }, NET = { mtn: 'MTN Mobile Money', vod: 'Telecel Cash', atl: 'AT Money' };
+const GONE = ['failed', 'reversed', 'abandoned', 'blocked', 'rejected', 'not_found'];
+const entry = (id, text) => ['log/' + id, { id, t: new Date().toISOString(), by: 'Paystack', uid: 'server', text }];
+async function closePayout(fs, ref, tx) {
+  if (tx.status !== 'success' && !GONE.includes(tx.status)) return tx.status;
+  const [found] = await fs.query('requests', { 'payout.ref': ref }); if (!found) return null;
+  return fs.transact(async t => {
+    const at = new Date().toISOString(), path = 'requests/' + found.id, [r, fund, u] = await fs.getMany([path, 'meta/fund', 'users/' + found.userId], t), p = r?.payout;
+    if (!p || p.ref !== ref) return { writes: [], result: null };
+    const said = text => [...r.hist, { t: at, by: p.by, text }], name = u?.name || 'Removed member';
+    if (r.status === 'paid') return { result: 'success', writes: tx.status === 'reversed' ? [['sec/' + ref + '-r', { id: ref + '-r', t: at, type: 'Payment', sev: 'high', uid: 'server', text: `Paystack returned the payout ${ref} to ${name} (GHS ${r.amount}) after it was recorded as paid. Check it and correct Welfare Payouts` }]] : [] };
+    if (r.status !== 'approved') return { writes: [], result: null };
+    if (tx.status !== 'success') { const { payout, ...rest } = r; return { result: 'failed', writes: [[path, { ...rest, hist: said('Transfer did not go through, ref ' + ref) }], entry(ref + '-x', `Transfer to ${name} did not go through (${ref})`)] }; }
+    if (tx.amount !== Math.round(r.amount * 100)) throw new Error('Payout amount differs for ' + ref);
+    const test = p.mode === 'test', id = 'wfp-' + ref.slice(3), self = p.byId === r.userId ? ` (Treasurer paid own request; approved by ${(r.approvals || []).map(a => a.name).join(' and ')})` : '';
+    const writes = [['expenses/' + id, { id, office: u?.office || '', date: today(), category: r.type, beneficiary: name, amount: r.amount, note: `${test ? 'TEST, no real money. ' : ''}${NET[p.net]} ${p.phone}, ref ${ref}${self}`, by: p.by, requestId: r.id, ...(test ? { test: true } : {}) }],
+      [path, { ...r, status: 'paid', expenseId: id, hist: said(`${test ? 'Test payout, no money sent' : 'Paid by mobile money'}, ref ${ref}`) }], entry(ref + '-ok', `Welfare payout GHS ${r.amount} to ${name} sent by mobile money${test ? ' (test)' : ''} (${ref})`)];
+    if (fund) writes.push(['meta/fund', { col: fund.col, sp: Math.round((fund.sp + r.amount) * 100) / 100 }]);
+    return { writes, result: 'success' };
+  });
+}
+// asks Paystack what happened to a transfer that was started
+async function checkPayout(env, fs, p) {
+  let tx; try { tx = await paystack(env, p.mode, '/transfer/verify/' + p.ref); }
+  catch (e) { if (!/not found/i.test(e.message)) throw e; if (Date.now() - new Date(p.t) < 120000) return 'pending'; tx = { status: 'not_found' }; }
+  return await closePayout(fs, p.ref, tx) || tx.status;
+}
+async function payout(req, env, fs, path) {
+  const me = await member(req, fs), user = await fs.get('users/' + me.id);
+  if (me.login.role !== 'executive' || user?.active === false || (user?.title || '').trim().toLowerCase() !== 'treasurer') throw new Fail(403, 'Only the Treasurer can pay a welfare request');
+  if (path === 'payout/status') {
+    const r = await fs.get('requests/' + (new URL(req.url).searchParams.get('request') || '').replace(/[^\w-]/g, '_')); if (!r?.payout) throw new Fail(404, 'No transfer has been started for this request');
+    return json({ status: r.status === 'paid' ? 'success' : await checkPayout(env, fs, r.payout) });
+  }
+  if (path !== 'payout' || req.method !== 'POST') throw new Fail(404, 'Not found');
+  if (!env.PAYOUT_KEY || !(keys(env).live || keys(env).test)) throw new Fail(503, 'Sending to mobile money is not set up yet');
+  if (!limit('payout:' + me.uid, 6, 900000)) throw new Fail(429, 'Too many tries. Wait 15 minutes');
+  if (!same(await sha1(req.headers.get('X-Payout-Key') || ''), await sha1(env.PAYOUT_KEY.trim()))) throw new Fail(403, 'The payout key is wrong');
+  const b = await req.json().catch(() => ({})), id = String(b.requestId || ''), net = String(b.net || ''), phone = String(b.phone || ''), mode = modeFor(env, me), ref = 'wf-' + rand(12);
+  if (!/^[\w-]{1,60}$/.test(id) || !Object.hasOwn(BANK, net) || !/^0\d{9}$/.test(phone)) throw new Fail(400, 'Check the number and network');
+  // Saved before any money moves, so a lost connection can never cause a second transfer.
+  const r = await fs.transact(async t => {
+    const [r, fund] = await fs.getMany(['requests/' + id, 'meta/fund'], t), ok = r?.approvals || [];
+    if (!r || r.status !== 'approved') throw new Fail(409, 'This request is not waiting for payment');
+    if (r.payout) throw new Fail(409, 'A transfer was already started. Tap Check transfer status');
+    if (new Set(ok.map(a => a.id).filter(x => x !== r.userId)).size < 2) throw new Fail(403, 'Two executives must approve this request first');
+    if (ok.some(a => a.id === me.id)) throw new Fail(403, 'You approved this request, so you cannot pay it');
+    if (r.userId === me.id && (phone !== r.phone || net !== r.net)) throw new Fail(403, 'Your own request can only be paid to the number that was approved');
+    const held = (await fs.query('requests', { status: 'approved' })).reduce((n, x) => n + (x.payout ? x.amount : 0), 0);
+    if (!fund || fund.col - fund.sp - held < r.amount) throw new Fail(409, 'The fund balance is too low for this payment');
+    const next = { ...r, tries: (r.tries || 0) + 1, payout: { ref, net, phone, by: user.name, byId: me.id, mode, t: new Date().toISOString() } }, moved = r.phone && (phone !== r.phone || net !== r.net) ? ` instead of the approved ${NET[r.net] || ''} ${r.phone}` : '';
+    next.hist = [...r.hist, { t: next.payout.t, by: user.name, text: `${mode === 'test' ? 'Test transfer' : 'Transfer'} started to ${NET[net]} ${phone}${moved}, ref ${ref}` }];
+    return { writes: [['requests/' + id, next], ['log/' + ref, { id: ref, t: next.payout.t, by: user.name, uid: 'server', text: `Welfare payout GHS ${r.amount} started to ${NET[net]} ${phone}${moved} (${ref})` }]], result: next };
+  });
+  let to;
+  try { to = await paystack(env, mode, '/transferrecipient', { type: 'mobile_money', name: r.momoName || user.name, account_number: phone, bank_code: BANK[net], currency: 'GHS' }); }
+  catch (e) { await closePayout(fs, ref, { status: 'failed' }); throw e; } // nothing was sent
+  try {
+    const tx = await paystack(env, mode, '/transfer', { source: 'balance', amount: Math.round(r.amount * 100), currency: 'GHS', recipient: to.recipient_code, reference: ref, reason: `Welfare support: ${r.type}`.slice(0, 100) });
+    return json({ status: await closePayout(fs, ref, tx) || tx.status });
+  } catch (e) { // refused, or the answer was lost: ask Paystack which it was before allowing another try
+    console.error('transfer', ref, e.message);
+    const gone = e instanceof Fail && await paystack(env, mode, '/transfer/verify/' + ref).then(() => false, x => /not found/i.test(x.message));
+    if (gone) { await closePayout(fs, ref, { status: 'failed' }); throw e; }
+    throw new Fail(502, 'Paystack has not confirmed this transfer. Tap Check transfer status before trying again');
+  }
+}
 
 /* ===== welfare proof photos on Cloudinary, stored privately ("authenticated") and shown only through this server ===== */
 const sha1 = async (s, as = 'hex') => { const b = await crypto.subtle.digest('SHA-1', te.encode(s)); return as === 'hex' ? hex(b) : btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_'); };
@@ -279,11 +364,12 @@ async function event(req, fs) {
 export async function handle(req, env) {
   const path = new URL(req.url).pathname.replace(/^\/api\/?/, '').replace(/\/$/, ''), fs = store(env);
   try {
-    if (path === 'config') { const up = !!env.SERVER_PASSWORD, k = env.PAYSTACK_SECRET_KEY || ''; return json({ server: up, pay: up && !!k, test: k.startsWith('sk_test'), photos: up && !!(env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET) }); }
-    if (path !== 'pay/status' && path !== 'photo' && path !== 'tfa' && req.method !== 'POST') throw new Fail(405, 'Not allowed');
+    if (path === 'config') { const up = !!env.SERVER_PASSWORD, k = keys(env), any = up && !!(k.live || k.test); return json({ server: up, pay: any, live: up && !!k.live, testKey: up && !!k.test, test: any && !k.live, payouts: any && !!env.PAYOUT_KEY, photos: up && !!(env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET) }); }
+    if (!['pay/status', 'pay/name', 'payout/status', 'photo', 'tfa'].includes(path) && req.method !== 'POST') throw new Fail(405, 'Not allowed');
     if (path === 'event') return await event(req, fs);
     if (path === 'tfa') return await twoStep(req, fs);
     if (path === 'photo') return await photo(req, env, fs);
+    if (path === 'payout' || path === 'payout/status') return await payout(req, env, fs, path);
     if (path === 'pay' || path.startsWith('pay/')) return await pay(req, env, fs, path);
     throw new Fail(404, 'Not found');
   } catch (e) {

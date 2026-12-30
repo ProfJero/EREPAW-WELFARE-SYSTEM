@@ -2,21 +2,21 @@
 import { test, before } from 'node:test';
 import { initializeApp } from 'firebase/app';
 import { getAuth, connectAuthEmulator, signInWithEmailAndPassword } from 'firebase/auth';
-import { getFirestore, connectFirestoreEmulator, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, query, where } from 'firebase/firestore';
+import { getFirestore, connectFirestoreEmulator, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, query, where, writeBatch } from 'firebase/firestore';
 import { AP, FP, P, who, d, c, no, makeServer } from './helpers.mjs';
 
 const pay = (o = {}) => ({ id: 'm1_2026-01', userId: 'm1', name: 'M', month: '2026-01', amount: 50, by: 't1', void: false, receipt: 'ERP-1001', ...o });
-let server, owner, treas, exec, mem, mem2, off, stranger, anon;
+let server, owner, treas, exec, exec2, exec3, mem, mem2, off, stranger, anon;
 
 before(async () => {
   await makeServer(); server = await who('server@erepaw.invalid');
   owner = await who('tprincenana@gmail.com', true);
-  [treas, exec, mem, mem2, off, stranger] = await Promise.all(['t', 'e', 'm', 'm2', 'o', 's'].map(x => who(x + '@erepaw.invalid')));
+  [treas, exec, exec2, exec3, mem, mem2, off, stranger] = await Promise.all(['t', 'e', 'e2', 'e3', 'm', 'm2', 'o', 's'].map(x => who(x + '@erepaw.invalid')));
   anon = await who();
   const L = (u, memberId, role, treasurer = false, active = true) => setDoc(d(owner, 'logins/' + u.uid), { memberId, role, treasurer, active });
-  await Promise.all([L(treas, 't1', 'executive', true), L(exec, 'e1', 'executive'), L(mem, 'm1', 'member'), L(mem2, 'm2', 'member'), L(off, 'o1', 'member', false, false)]);
-  const U = (id, role) => setDoc(d(owner, 'users/' + id), { id, name: id, phone: '1', role, title: '', active: true, defaultPw: true });
-  await Promise.all([U('t1', 'executive'), U('e1', 'executive'), U('m1', 'member'), U('m2', 'member'),
+  await Promise.all([L(treas, 't1', 'executive', true), L(exec, 'e1', 'executive'), L(exec2, 'e2', 'executive'), L(exec3, 'e3', 'executive'), L(mem, 'm1', 'member'), L(mem2, 'm2', 'member'), L(off, 'o1', 'member', false, false)]);
+  const U = (id, role) => setDoc(d(owner, 'users/' + id), { id, name: id, phone: '1', role, title: id === 't1' ? 'Treasurer' : '', active: true, defaultPw: true });
+  await Promise.all([U('t1', 'executive'), U('e1', 'executive'), U('e2', 'executive'), U('e3', 'executive'), U('m1', 'member'), U('m2', 'member'),
     setDoc(d(owner, 'meta/settings'), { name: 'X', amount: 50 }), setDoc(d(owner, 'meta/private'), { defaultPassword: 'Secret#123' }),
     setDoc(d(owner, 'meta/fund'), { col: 0, sp: 0 }), setDoc(d(owner, 'meta/counter'), { next: 1000 }), setDoc(d(owner, 'usernames/m1'), { email: 'm@erepaw.invalid' }),
     setDoc(d(owner, 'payments/m2_2026-01'), pay({ id: 'm2_2026-01', userId: 'm2' }))]);
@@ -61,7 +61,7 @@ test('treasurer records but cannot edit, void, delete or promote', async () => {
   await no(setDoc(d(treas, 'payments/m1_2026-02'), pay({ id: 'm1_2026-02', month: '2026-02', amount: -5 })));
   await no(setDoc(d(treas, 'payments/m1_2026-02'), pay({ id: 'm1_2026-02', month: '2026-02', by: 'e1' })));
   await no(setDoc(d(treas, 'payments/m1_2026-02'), pay({ id: 'm1_2026-02' })));
-  await setDoc(d(treas, 'expenses/x'), { id: 'x', amount: 5 }); await no(deleteDoc(d(treas, 'expenses/x')));
+  await no(setDoc(d(treas, 'expenses/x'), { id: 'x', amount: 5 }));
   await setDoc(d(treas, 'meta/counter'), { next: 1001 }); await no(setDoc(d(treas, 'meta/counter'), { next: 5 }));
   await setDoc(d(treas, 'users/n'), { id: 'n', role: 'member', title: '' }); await no(setDoc(d(treas, 'users/n2'), { id: 'n2', role: 'admin', title: '' }));
   await setDoc(d(treas, 'logins/nn'), { memberId: 'n', role: 'member', treasurer: false, active: true });
@@ -73,19 +73,38 @@ test('admin can void and delete; other collections stay closed', async () => {
   await no(getDoc(doc(owner.db, 'other/x')));
 });
 
-const rq = (o = {}) => ({ id: 'r1', userId: 'm1', type: 'Medical', amount: 300, eventDate: '2026-01-01', note: 'x', proof: '', status: 'submitted', t: 'x', hist: [{ t: 'x', by: 'm', text: 'Submitted' }], ...o });
+const rq = (o = {}) => ({ id: 'r1', userId: 'm1', type: 'Medical', amount: 300, eventDate: '2026-01-01', note: 'x', proof: '', phone: '0241234567', net: 'mtn', momoName: 'M', status: 'submitted', t: 'x', hist: [{ t: 'x', by: 'm', text: 'Submitted' }], ...o });
 const step = (status, more = {}) => ({ status, hist: [...rq().hist, { t: 'y', by: 'z', text: status }], ...more });
 test('welfare requests: apply, decide, pay, never on your own', async () => {
   await updateDoc(d(owner, 'meta/settings'), { welfare: { minMonths: 1, maxArrears: 0, benefits: { Medical: 300 } }, approvers: ['e1'] });
   await no(setDoc(d(mem, 'requests/r1'), rq({ amount: 9000 }))); await no(setDoc(d(mem, 'requests/r1'), rq({ status: 'approved' }))); await no(setDoc(d(mem, 'requests/r1'), rq({ userId: 'm2' })));
   await no(setDoc(d(mem, 'requests/r1'), rq({ proof: 'https://evil' })));
   await setDoc(d(mem, 'requests/r1'), rq()); await no(getDoc(d(mem2, 'requests/r1'))); await getDocs(query(c(mem, 'requests'), where('userId', '==', 'm1')));
-  await no(updateDoc(d(mem, 'requests/r1'), step('approved'))); await no(updateDoc(d(treas, 'requests/r1'), step('approved'))); await no(updateDoc(d(exec, 'requests/r1'), step('approved', { amount: 1 })));
-  await no(updateDoc(d(exec, 'requests/r1'), { status: 'approved', hist: [{ text: 'a' }, { text: 'b' }] })); await no(updateDoc(d(treas, 'requests/r1'), step('paid', { expenseId: 'x' })));
-  await updateDoc(d(exec, 'requests/r1'), step('approved')); await no(updateDoc(d(mem, 'requests/r1'), { ...step('cancelled') }));
-  const h = [...step('approved').hist, { t: 'z', by: 't', text: 'Paid' }];
-  await no(updateDoc(d(exec, 'requests/r1'), { status: 'paid', expenseId: 'x', hist: h })); await updateDoc(d(treas, 'requests/r1'), { status: 'paid', expenseId: 'x', hist: h });
-  await setDoc(d(exec, 'requests/r2'), rq({ id: 'r2', userId: 'e1' })); await no(updateDoc(d(exec, 'requests/r2'), step('approved'))); await updateDoc(d(exec, 'requests/r2'), step('cancelled'));
+  await no(setDoc(d(mem, 'requests/r9'), rq({ id: 'r9', phone: '12' }))); await no(setDoc(d(mem, 'requests/r9'), rq({ id: 'r9', approvals: [{ id: 'e1' }] })));
+  // two different approvers, one after the other
+  await updateDoc(d(owner, 'meta/settings'), { approvers: ['e1', 'e2', 't1'] });
+  const A = { id: 'e1', name: 'E1' }, B = { id: 'e2', name: 'E2' }, h1 = step('First').hist, h2 = [...h1, { t: 'z', by: 'e2', text: 'Approved' }], set = (u, o, id = 'r1') => updateDoc(d(u, 'requests/' + id), o);
+  for (const u of [mem, treas, exec3, exec]) await no(set(u, step('approved'))); await no(set(exec, step('approved', { approvals: [A] }))); await no(set(exec, step('approved', { approvals: [A, B] })));
+  await no(set(exec, step('submitted', { approvals: [B] }))); await no(set(exec3, step('submitted', { approvals: [{ id: 'e3', name: 'x' }] }))); await no(set(treas, step('submitted', { approvals: [{ id: 't1', name: 'x' }] })));
+  await no(set(exec, step('submitted', { approvals: [A], amount: 1 }))); await no(set(exec, step('submitted', { approvals: [A], phone: '0240000000' })));
+  await set(exec, { status: 'submitted', hist: h1, approvals: [A] });
+  await no(set(exec, { status: 'approved', hist: h2, approvals: [A, A] })); await no(set(exec2, { status: 'approved', hist: h2, approvals: [{ id: 'e3', name: 'forged' }, B] })); await no(set(exec2, { status: 'approved', hist: h2, approvals: [B, B] }));
+  await no(set(treas, { status: 'paid', expenseId: 'w1', hist: h2 }));
+  await set(exec2, { status: 'approved', hist: h2, approvals: [A, B] }); await no(set(mem, { status: 'cancelled', hist: [...h2, {}] }));
+  // paid once, by the Treasurer, together with the matching entry
+  const h3 = [...h2, { t: 'z', by: 't', text: 'Paid' }], x = { id: 'w1', requestId: 'r1', amount: 300, category: 'Medical', beneficiary: 'M', by: 't' };
+  const both = (u, exp = x, req = { status: 'paid', expenseId: 'w1', hist: h3 }) => { const w = writeBatch(u.db); w.set(d(u, 'expenses/w1'), exp); w.update(d(u, 'requests/r1'), req); return w.commit(); };
+  await no(both(exec3)); await no(both(exec)); await no(both(treas, { ...x, amount: 900 })); await no(set(treas, { status: 'paid', expenseId: 'w1', hist: h3 })); await no(setDoc(d(treas, 'expenses/w1'), x)); await no(set(treas, { payout: { ref: 'x' }, hist: h3 }));
+  await both(treas); await no(setDoc(d(treas, 'expenses/w2'), { ...x, id: 'w2' }));
+  await setDoc(d(exec, 'requests/r2'), rq({ id: 'r2', userId: 'e1' })); await no(set(exec, step('submitted', { approvals: [A] }), 'r2')); await no(set(exec, step('declined'), 'r2')); await set(exec, step('cancelled'), 'r2');
+});
+test('other payouts count only after a second person approves them', async () => {
+  const p = { id: 'q1', amount: 40, category: 'Admin', beneficiary: 'Printer', by: 'T', byId: 't1' }, ok = u => { const w = writeBatch(u.db); w.delete(d(u, 'pending/q1')); w.set(d(u, 'expenses/q1'), { ...p, approvedBy: 'x', okBy: u === exec ? 'e1' : u === treas ? 't1' : 'e3' }); return w.commit(); };
+  await no(setDoc(d(exec, 'pending/q1'), { ...p, byId: 'e1' })); await no(setDoc(d(treas, 'pending/q1'), { ...p, byId: 'e1' })); await setDoc(d(treas, 'pending/q1'), p); await no(updateDoc(d(treas, 'pending/q1'), { amount: 4000 }));
+  await no(ok(treas)); await no(ok(exec3)); await no(getDocs(c(mem, 'pending')));
+  await no(setDoc(d(exec, 'expenses/q1'), { ...p, approvedBy: 'x', okBy: 'e1' })); // must also take it off the list
+  { const w = writeBatch(exec.db); w.delete(d(exec, 'pending/q1')); w.set(d(exec, 'expenses/q1'), { ...p, amount: 4000, approvedBy: 'x', okBy: 'e1' }); await no(w.commit()); }
+  await ok(exec); await no(setDoc(d(exec, 'expenses/q9'), { ...p, id: 'q9', okBy: 'e1' })); await setDoc(d(exec, 'meta/fund'), { col: 0, sp: 40 });
 });
 test('security events, server-only data and contact details', async () => {
   const e = { id: 's1', t: 'x', type: 'Blocked', sev: 'high', text: 'x', uid: mem.uid };

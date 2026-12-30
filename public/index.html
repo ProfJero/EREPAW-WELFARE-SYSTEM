@@ -1020,6 +1020,7 @@ body .lx.v2 .v-help{text-align:center}body .lx.v2 .v-trust{justify-content:cente
  body .lx.v2 .btn.primary{height:54px}
 }
 </style>
+<style>/* smaller laptops: keep the header inside the page */@media(min-width:861px) and (max-width:1180px){html body #app header.top{gap:8px}html body #app header.top .inst span{display:none}html body #app header.top .inst{padding-inline:8px}}</style>
 <style id="pay-frame">
 .is-busy:not(#_){position:relative!important;transition:none!important;color:transparent!important;-webkit-text-fill-color:transparent!important;text-shadow:none!important;pointer-events:none}.is-busy>*{visibility:hidden!important}
 .is-busy::after{content:""!important;position:absolute!important;inset:0!important;margin:auto!important;width:18px!important;height:18px!important;transform:none;opacity:1!important;background:none!important;border-radius:50%!important;border:2.5px solid color-mix(in srgb,var(--brand) 25%,transparent)!important;border-top-color:var(--brand)!important;box-shadow:none!important;animation:p-spin .7s linear infinite!important}
@@ -1150,7 +1151,7 @@ const report=(type,user)=>{post('event',{type,user}).catch(()=>{})}; /* problems
 
 /* ===== Firestore sync: the app edits DB, then save() sends only the documents that changed ===== */
 let base=new Map(),login=null,feed=null,ready=false,stale=false,settled={};
-const emptyDB=()=>({settings:defSettings(),users:[],payments:[],expenses:[],announcements:[],log:[],requests:[],sec:[],inc:{},fund:null,contact:null});
+const emptyDB=()=>({settings:defSettings(),users:[],payments:[],expenses:[],announcements:[],log:[],requests:[],sec:[],pendingPay:[],inc:{},fund:null,contact:null});
 const defSettings=()=>({name:'EREPAW WELFARE SYSTEM',amount:50,startMonth:NOW.getFullYear()+'-01'});
 const isTreasurer=u=>u.role==='executive'&&['treasurer','financial secretary'].includes((u.title||'').trim().replace(/\s+/g,' ').toLowerCase());
 const canon=v=>Array.isArray(v)?v.map(canon):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().filter(k=>v[k]!==undefined).map(k=>[k,canon(v[k])])):v;
@@ -1160,7 +1161,7 @@ function toDocs(){
  DB.users.forEach(u=>{put('users/'+u.id,u);if(!u.uid)return;
   put('logins/'+u.uid,{memberId:u.id,role:u.role,treasurer:isTreasurer(u),active:u.active!==false});
   if(FB.isHidden(u.loginEmail))put('usernames/'+u.username,{email:u.loginEmail})});
- ['payments','expenses','announcements','requests','sec','log'].forEach(c=>DB[c].forEach(x=>put(c+'/'+x.id,x)));
+ ['payments','expenses','announcements','requests','sec','log'].forEach(c=>DB[c].forEach(x=>put(c+'/'+x.id,x)));DB.pendingPay.forEach(x=>put('pending/'+x.id,x));
  return m;
 }
 /* all=true also removes log entries (erase and restore only) */
@@ -1178,6 +1179,7 @@ const recNo=p=>+String(p.receipt||'').replace(/\D/g,'')||0;
 function onData(name,data,pend){
  if(!DB)return;
  if(name==='login'){if(ready&&(!data||data.active!==true||data.role!==login.role||data.treasurer!==login.treasurer))logout('Your access was changed or your session ended. Please sign in again.');else if(ready&&!!data.tfa!==!!login.tfa){login=data;stale=true;remoteRender()}return}
+ if(name==='pending')name='pendingPay';
  const sig=()=>JSON.stringify(canon(name.startsWith('meta/')?[DB.settings,DB.fund,DB.contact]:DB[name])),was=sig();clean(data);
  if(name==='meta/settings')DB.settings={...defSettings(),nextReceipt:DB.settings.nextReceipt,defaultPassword:DB.settings.defaultPassword,monKey:DB.settings.monKey,...data};
  else if(name==='meta/private')DB.settings.defaultPassword=data?.defaultPassword||'';
@@ -1202,9 +1204,9 @@ function onData(name,data,pend){
 }
 /* keep the public fund totals equal to the ledger */
 function syncFund(){
- if(!ready||!canRecord())return;
+ if(!ready||!(canRecord()||window.wfApprover?.()))return;
  const tr=DB.users.find(u=>u.role==='executive'&&u.active!==false&&(u.title||'').trim().toLowerCase()==='treasurer'),ct={id:tr?tr.id:'',name:tr?tr.name:'',phone:tr?tr.phone||'':''};
- if(settled.users&&JSON.stringify(canon(DB.contact))!==JSON.stringify(canon(ct))){DB.contact=ct;FB.commit([['meta/contact',ct]]).catch(()=>{})}
+ if(canRecord()&&settled.users&&JSON.stringify(canon(DB.contact))!==JSON.stringify(canon(ct))){DB.contact=ct;FB.commit([['meta/contact',ct]]).catch(()=>{})}
  if(!settled.payments||!settled.expenses)return;
  const f=fundStats(),r=n=>Math.round(n*100)/100,col=r(f.col),sp=r(f.sp);
  if(DB.fund&&DB.fund.col===col&&DB.fund.sp===sp)return;
@@ -1286,7 +1288,7 @@ function applyRestore(d){
    let n=cleanName(u.username)||cleanName(u.name)||'user';if(n.length<2)n+='01';const b=n;for(let i=2;taken.has(n);i++)n=b+i;taken.add(n);return{...u,username:n}});
   const next=Math.max(DB.settings.nextReceipt||1000,+d.settings.nextReceipt||0,...d.payments.map(recNo));
   const fix=a=>(a||[]).map(x=>({...x,id:okId(x.id)}));clean(d);
-  DB={settings:{...DB.settings,...d.settings,nextReceipt:next,lockdown:!!DB.settings.lockdown},users:[me,...users],payments:fix(d.payments),expenses:fix(d.expenses),announcements:fix(d.announcements),log:fix(d.log).slice(0,400),requests:fix(d.requests),sec:fix(d.sec).slice(0,400),inc:Object.fromEntries(Object.entries(d.inc||{}).filter(([k])=>!k.includes('/'))),fund:null,contact:DB.contact};
+  DB={settings:{...DB.settings,...d.settings,nextReceipt:next,lockdown:!!DB.settings.lockdown,payTest:false},users:[me,...users],payments:fix(d.payments),expenses:fix(d.expenses),announcements:fix(d.announcements),log:fix(d.log).slice(0,400),requests:fix(d.requests),pendingPay:fix(d.pendingPay),sec:fix(d.sec).slice(0,400),inc:Object.fromEntries(Object.entries(d.inc||{}).filter(([k])=>!k.includes('/'))),fund:null,contact:DB.contact};
   delete DB.settings.adminReset;logAct('Restored a backup');secLog('Data','med','Backup restored');
   render();toast('Restoring…');const done=save(true);await FB.commit([['meta/counter',{next}]]).catch(()=>{});await done;toast('Restore finished','ok');
  },'Restore')}
@@ -1558,6 +1560,7 @@ PAGES.settings=()=>{const s=DB.settings;return `<div class="pagehead"><div><h1>S
  <div class="card"><h3>${ic('lock')} Security &amp; backup</h3>
  <div class="secrow"><span>Saved data</span><b class="y">Firebase cloud, live on every device</b></div><div class="secrow"><span>Passwords</span><b class="y">Held by Firebase Authentication</b></div><div class="secrow"><span>Auto sign-out</span><b class="y">After 10 minutes idle</b></div>
  <p class="muted sm" style="margin:12px 0">Records are stored online and shared by all users. Download an encrypted backup regularly, and always before erasing or restoring.</p>
+ ${isAdmin()&&(CFG.pay||CFG.testKey)?`<div class="secrow"><span>Online payment</span><b class="y">${CFG.live?'Live key ready':'Test key only'}${CFG.testKey&&CFG.live?', test key ready':''}</b></div>${CFG.live?`<div class="secrow"><span>Paystack test mode${CFG.testKey?'':'<br><small class="muted">Add PAYSTACK_TEST_SECRET_KEY in Cloudflare to use it</small>'}</span>${CFG.testKey?`<button type="button" class="btn sm" data-act="payTest">${DB.settings.payTest?'Turn off':'Turn on'}</button>`:''}</div>`:''}<div class="secrow"><span>Send payouts to mobile money</span><b class="y">${CFG.payouts?'Ready':'Not set up'}</b></div>`:''}
  <div style="display:grid;gap:10px"><button class="btn primary" data-act="backup">${ic('lock')} Download encrypted backup</button><label class="btn" style="margin:0;cursor:pointer">${ic('up')} Restore from backup<input type="file" accept=".json" data-file="restore" style="display:none"></label><button class="btn" data-act="backupPlain">${ic('down')} Plain backup (not encrypted)</button>
  <button class="btn danger" data-act="wipe">${ic('trash')} Erase everything &amp; start fresh</button></div></div></div>`};
 
@@ -1698,7 +1701,7 @@ const actions={
  delAnn(d){DB.announcements=DB.announcements.filter(a=>a.id!==d.id);save();render()},
  backup(){if(!CAN)return toast('Encryption is not available in this browser','err');modal(`${mhead('Encrypted backup')}<form data-form="backup"><div class="mb"><p class="muted" style="margin-bottom:12px">Your backup is locked with a password using AES-256. <b>Keep this password safe: it cannot be recovered.</b></p><label>Backup password (8+ characters: capital, small letter, number and special character)<input type="password" name="a" minlength="8" required autocomplete="new-password"></label><label>Confirm password<input type="password" name="b" required autocomplete="new-password"></label></div><div class="mf"><button type="button" class="btn" data-act="closeModal">Cancel</button><button class="btn primary">${ic('down')} Download encrypted backup</button></div></form>`)},
  backupPlain(){confirmBox('Download unencrypted backup?','This file contains names, phone numbers and payments in readable form. Anyone who gets the file can read it. Prefer the encrypted backup.',()=>{dl('erepaw-backup-'+todayStr()+'.json',JSON.stringify(DB,null,1),'application/json');logAct('Downloaded plain backup');save()},'Download anyway')},
- wipe(){if(!isAdmin())return;confirmBox('Erase everything?','This deletes ALL contributors, payments and payouts for everyone. Only your admin login will remain. Download a backup first!',async()=>{DB={settings:{...DB.settings,nextReceipt:1000},users:[ME],payments:[],expenses:[],announcements:[],log:[],requests:[],sec:[],inc:{},fund:null,contact:DB.contact};const at=new Date().toISOString();logAct('Erased all data');render();const done=save(true);await FB.commit([['meta/counter',{next:1000}]]).catch(()=>{});await done;await Promise.all([FB.purge('log',at),FB.purge('sec',at)]);toast('System cleared')},'Erase all')},
+ wipe(){if(!isAdmin())return;confirmBox('Erase everything?','This deletes ALL contributors, payments and payouts for everyone. Only your admin login will remain. Download a backup first!',async()=>{DB={settings:{...DB.settings,nextReceipt:1000},users:[ME],payments:[],expenses:[],announcements:[],log:[],requests:[],sec:[],pendingPay:[],inc:{},fund:null,contact:DB.contact};const at=new Date().toISOString();logAct('Erased all data');render();const done=save(true);await FB.commit([['meta/counter',{next:1000}]]).catch(()=>{});await done;await Promise.all([FB.purge('log',at),FB.purge('sec',at)]);toast('System cleared')},'Erase all')},
  forgot(){modal(`${mhead('Forgot password')}<form data-form="forgot"><div class="mb"><p class="muted" style="margin-bottom:12px">If you sign in with an <b>email address</b>, enter it and we will send you a link to choose a new password. If you sign in with a <b>username</b>, ask the administrator for a temporary password.</p><label>Email address<input type="email" name="email" required autocomplete="email"></label></div><div class="mf"><button type="button" class="btn" data-act="closeModal">Cancel</button><button class="btn primary">${ic('send')} Send link</button></div></form>`)}
 };
 document.addEventListener('click',e=>{const t=e.target.closest('[data-act]');if(!t)return;const a=actions[t.dataset.act];if(a){if(t.classList.contains('is-busy'))return;if(t.tagName==='A'&&t.getAttribute('href')==='#')e.preventDefault();working(t,a(t.dataset,t,e))}});
@@ -1793,7 +1796,7 @@ const forms={
  async restoreEnc(f){
   try{const d=await decBackup(JSON.parse(pendingBackup),String(new FormData(f).get('a')));closeModal();applyRestore(d)}catch(e){toast('Wrong password or damaged backup','err')}
  },
- expense(f){if(!canRecord())return denied();const fd=new FormData(f);let cat=fd.get('category');if(cat==='__new'){const n=String(fd.get('newcat')||'').trim();if(!n)return toast('Enter the new category name','err');cat=cats().find(c=>c.toLowerCase()===n.toLowerCase())||n}DB.expenses.push({id:gid(),office:canonOff(fd.get('office')),date:fd.get('date'),category:cat,beneficiary:fd.get('beneficiary'),amount:+fd.get('amount'),note:fd.get('note'),by:ME.name});logAct(`Payout ${money(+fd.get('amount'))} to ${fd.get('beneficiary')}`);save();closeModal();render();toast('Payout recorded','ok')},
+ expense(f){if(!canRecord())return denied();const fd=new FormData(f);let cat=fd.get('category');if(cat==='__new'){const n=String(fd.get('newcat')||'').trim();if(!n)return toast('Enter the new category name','err');cat=cats().find(c=>c.toLowerCase()===n.toLowerCase())||n}DB.pendingPay.push({id:gid(),office:canonOff(fd.get('office')),date:fd.get('date'),category:cat,beneficiary:fd.get('beneficiary')||'',amount:+fd.get('amount'),note:fd.get('note')||'',by:ME.name,byId:ME.id});logAct(`Payout ${money(+fd.get('amount'))} to ${fd.get('beneficiary')||cat} submitted for approval`);save();closeModal();render();toast('Saved. Waiting for a second person to approve','ok')},
  ann(f){const fd=new FormData(f);DB.announcements.unshift({id:gid(),title:fd.get('title'),body:fd.get('body'),prio:fd.get('prio'),date:todayStr(),ts:Date.now(),by:ME.name});logAct('Posted announcement');save();closeModal();render();toast('Published','ok')},
  settings(f){const fd=new FormData(f),dp=String(fd.get('defpw')||'').trim();if(dp&&pwRule(dp))return toast('Default password: '+pwRule(dp),'err');Object.assign(DB.settings,{name:fd.get('name'),amount:+fd.get('amount'),startMonth:fd.get('start'),defaultPassword:dp});logAct('Updated settings');save();render();toast('Settings saved','ok')},
  profile(f){const fd=new FormData(f);ME.name=fd.get('name').trim();ME.phone=fd.get('phone').trim();save();render();toast('Profile updated','ok')},
@@ -1847,7 +1850,7 @@ async function openIt(user){
   if(!DB)return;ME=uById(p.memberId);if(!ME)return logout('This account is no longer available. Contact the administrator.');
   base=toDocs();ready=true;last=Date.now();store.set('erepaw_card',JSON.stringify({amount:DB.settings.amount,startMonth:DB.settings.startMonth}));store.set(LAST,String(last));state.page=defaultPage();
   if(fresh){fresh=false;logAct('Signed in ('+ME.role+')');save();render();welcome(ME)}else render();
-  if(isAdmin()&&FB.oldRules())toast('Some new features are off until the updated security rules are published in Firebase.','err');
+  if(isAdmin()&&FB.oldRules())toast('New welfare approvals and payouts are off until the updated security rules are published in Firebase.','err');
   syncFund();cfgReady.then(()=>{if(CFG.pay&&ME){window.payReturn();/* not on every refresh: the free Firebase plan counts reads */const k='erepaw_sweep_'+ME.id;let t=0;try{t=+sessionStorage.getItem(k)||0}catch(e){}if(Date.now()-t>6e5||store.get('erepaw_pay')?.length>2){try{sessionStorage.setItem(k,Date.now())}catch(e){}post('pay/sweep',{}).catch(()=>{})}}});
  }catch(e){console.error(e);logout(e.code==='unavailable'?'No internet connection. Check your network and try again.':'Could not load your records: '+e.message)}
 }
@@ -1946,7 +1949,9 @@ const box=()=>$('.pay');
 const close=()=>{stop();box()?.remove();P=null};
 function payable(u){const paid=stats(u).paidM,out=stats(u).unpaid.slice();for(let i=mi(curKey)+1;i<=mi(curKey)+12;i++){const k=fromMi(i);if(!paid.has(k))out.push(k)}return out}
 const total=()=>money(P.months.length*DB.settings.amount);
-const testNote=()=>CFG.test?'<p class="test">TEST MODE: no real money is taken. Payments are marked TEST.</p>':'';
+/* the admin can switch test payments on for staff; members always pay with the live key */
+window.testing=()=>!!ME&&(CFG.test||(CFG.testKey&&!!DB.settings.payTest&&staff()));
+const testNote=()=>testing()?'<p class="test">TEST MODE: no real money is taken. Payments are marked TEST.</p>':'';
 function screen(title,body,foot){
  let d=box();if(!d){d=document.createElement('div');d.className='pay';document.body.appendChild(d)}
  d.classList.remove('framed');
@@ -1956,7 +1961,7 @@ const err=m=>{const e=$('.pay .perr');if(e)e.textContent=m};
 const btn=(x,t)=>`<button type="button" class="btn primary" data-x="${x}">${t}</button>`;
 const status=ref=>srv('pay/status?ref='+encodeURIComponent(ref));
 async function start(id){
- if(!CFG.pay)return toast('Online payment is not set up yet','err');
+ if(!CFG.pay&&!testing())return toast('Online payment is not set up yet','err');
  if(!ME||(id!==ME.id&&!canRecord()))return denied();
  const u=uById(id);if(!u||!u.contributes)return toast('This account does not pay dues','err');
  /* a payment started earlier may have gone through after the window was closed */
@@ -2047,9 +2052,10 @@ function hooks(){
  if(['mine','history'].includes(state.page)){const st=stats(ME);main.insertAdjacentHTML('afterbegin',`<div class="paybar"><div><b>${st.arrears?'You owe '+money(st.arrears):'You are up to date'}</b><span>Pay with mobile money or card</span></div><button type="button" class="btn primary" data-pay>${st.arrears?'Pay now':'Pay ahead'}</button></div>`)}
 }
 /* while there are test payments in the records, admins are told and can clear them in one go */
-const tests=()=>isAdmin()?DB.payments.filter(p=>p.test):[];
-window.testCard=()=>{const l=tests();return l.length?`<div class="testbar"><div><b>${l.length} test payment${l.length>1?'s':''} in your records</b><span>${money(sum(l.filter(p=>!p.void),p=>p.amount))} that is not real money. Remove before you start using the live key.</span></div><button type="button" class="btn" data-act="clearTests">Remove test payments</button></div>`:''};
-actions.clearTests=()=>{if(!isAdmin())return denied();const l=tests();if(!l.length)return;confirmBox('Remove test payments?',`This deletes ${l.length} test payment(s). Those months become unpaid again and the fund totals go down. Real payments are not touched.`,()=>{const n=l.length;DB.payments=DB.payments.filter(p=>!p.test);logAct(`Removed ${n} test payment(s)`);save();render();toast('Test payments removed','ok')},'Remove')};
+const tests=()=>isAdmin()?[...DB.payments,...DB.expenses].filter(p=>p.test):[];
+window.testCard=()=>{const l=tests(),on=!!ME&&staff()&&testing()&&!CFG.test;return(on?`<div class="testbar"><div><b>Paystack test mode is on</b><span>Payments started by the admin and executives use test money. Members still pay for real.</span></div>${isAdmin()?'<button type="button" class="btn" data-act="payTest">Turn off</button>':''}</div>`:'')+(l.length?`<div class="testbar"><div><b>${l.length} test record${l.length>1?'s':''} in your books</b><span>These are not real money. Remove them when you finish testing.</span></div><button type="button" class="btn" data-act="clearTests">Remove test records</button></div>`:'')};
+actions.payTest=()=>{if(!isAdmin())return denied();if(!CFG.testKey)return toast('Add PAYSTACK_TEST_SECRET_KEY in Cloudflare first','err');const on=!DB.settings.payTest;confirmBox(on?'Turn on Paystack test mode?':'Turn off Paystack test mode?',on?'Payments started by the admin and executives will use the test key, so no real money moves. They are saved and marked TEST. Members keep paying with the live key.':'Everyone will use the live key again.',()=>{DB.settings.payTest=on;logAct('Paystack test mode turned '+(on?'on':'off'));save();render();toast('Test mode is '+(on?'on':'off'),'ok')},on?'Turn on':'Turn off')};
+actions.clearTests=()=>{if(!isAdmin())return denied();const l=tests();if(!l.length)return;confirmBox('Remove test records?',`This deletes ${l.length} test record(s). Those months become unpaid again, test payouts go back to waiting, and the fund totals are corrected. Real money is not touched.`,()=>{const n=l.length,gone=new Set(l.map(x=>x.id));DB.payments=DB.payments.filter(p=>!p.test);DB.expenses=DB.expenses.filter(e=>!e.test);DB.requests.filter(q=>q.expenseId&&gone.has(q.expenseId)).forEach(q=>{q.status='approved';delete q.expenseId;delete q.payout;q.hist.push({t:new Date().toISOString(),by:ME.name,text:'Test payout removed'})});logAct(`Removed ${n} test record(s)`);save();render();toast('Test records removed','ok')},'Remove')};
 const r0=render;render=function(){r0.apply(this,arguments);if(ME&&ready&&['logs','security','settings'].includes(state.page))feed?.history();if(ME&&['dashboard','payments','settings'].includes(state.page))$('#main')?.insertAdjacentHTML('afterbegin',testCard());hooks()};
 const p0=payModal;payModal=function(){p0.apply(this,arguments);if(CFG.pay)$('#payForm .mb')?.insertAdjacentHTML('afterbegin','<button type="button" class="btn primary" style="width:100%;justify-content:center;margin-bottom:12px" data-pay>Collect with Paystack (mobile money or card)</button>')};
 hooks();
@@ -2105,7 +2111,8 @@ document.addEventListener('click',async e=>{
  const b=e.target.closest('[data-install]');if(!b)return;
  if(dp){dp.prompt();const r=await dp.userChoice.catch(()=>({}));dp=null;if(r.outcome==='accepted')toast('Installing…','ok');paint();return}
  const steps=isIOS?`<li><span>Tap the <b>Share</b> button at the bottom of Safari</span></li><li><span>Scroll and choose <b>Add to Home Screen</b></span></li><li><span>Tap <b>Add</b>. EREPAW opens like an app</span></li>`:`<li><span>Open the browser menu (⋮ or ⋯)</span></li><li><span>Choose <b>Install app</b> or <b>Add to Home screen</b></span></li><li><span>Confirm. EREPAW opens like an app</span></li>`;
- const note=location.protocol==='file:'?'<p class="sm muted" style="margin-top:10px">Tip: installing only works when this page is opened from its https web address, not from a downloaded file.</p>':'';
+ const inApp=/FBAN|FBAV|Instagram|WhatsApp|; wv\)/i.test(navigator.userAgent);
+ const note=inApp?'<p class="sm muted" style="margin-top:10px"><b>You are inside another app’s browser.</b> Open this link in Chrome or Safari first.</p>':location.protocol!=='https:'?'<p class="sm muted" style="margin-top:10px">Tip: installing only works when this page is opened from its https web address, not from a downloaded file.</p>':'';
  modal(`${mhead('Install EREPAW')}<div class="mb"><div class="inst-hero"><img src="${png512||svgUrl}" alt=""><div><b>EREPAW Welfare System</b><div class="muted sm">Add it to your home screen for one-tap access.</div></div></div><ol class="ios-steps">${steps}</ol>${note}</div><div class="mf"><button class="btn primary" data-act="closeModal">Got it</button></div>`);
 });
 })();
@@ -2946,7 +2953,7 @@ function run(){
 new MutationObserver(run).observe(app,{childList:true});run();})();
 </script>
 <style id="sec-css">
-.nbtn{position:relative}.nbtn>b{position:absolute;top:-5px;right:-5px;background:#e5484d;color:#fff;border-radius:9px;font-size:10px;min-width:18px;line-height:18px}
+.nbtn{position:relative}.nbtn>b{position:absolute;top:-5px;right:-5px;background:#e5484d;color:#fff;border-radius:9px;font-size:10px;min-width:18px;line-height:18px;padding:0 5px;text-align:center}
 body .npop{position:fixed;z-index:999;right:12px;top:calc(68px + env(safe-area-inset-top,0px));width:min(390px,calc(100vw - 24px));max-height:min(75vh,600px);display:flex;flex-direction:column;background:#fff;color:#111a33;border:1px solid #e3e7f2;border-radius:20px;box-shadow:0 24px 64px #0b153d40;overflow:hidden;text-align:left}
 body .npop header{display:flex;justify-content:space-between;align-items:center;padding:16px 18px;background:linear-gradient(135deg,#132972,#1e5fb8);color:#fff;font-size:16px;font-weight:800}
 .npop header button{border:0;background:#fff;color:#132972;border-radius:20px;padding:5px 12px;font:inherit;font-size:12px;cursor:pointer}.npop header span{margin:0 8px 0 auto;font-size:12px;background:#fff2;border-radius:20px;padding:3px 10px}.npop .nl{overflow:auto;padding:6px 8px 10px}.npop h4{margin:10px 10px 4px;font-size:12px;opacity:.6}
@@ -3012,7 +3019,7 @@ const LA=logAct;logAct=function(t){LA(t);
  if(/backup/i.test(t)&&/download/i.test(t))DB.settings.lastBackup=Date.now()};
 
 /* notifications */
-const KIND={security:['Security','lock','#e5484d'],accounts:['Accounts','key','#e8792b'],settings:['Backup','sliders','#8b5cf6'],defaulters:['Dues','alert','#e8792b'],payments:['Payment','card','#14a89a'],mine:['Your dues','heart','#e5484d'],history:['Receipt','file','#14a89a'],announcements:['Announcement','bell','#2f7df6']};
+const KIND={expenses:['Payout','card','#14a89a'],welfare:['Welfare','heart','#0f9d6b'],security:['Security','lock','#e5484d'],accounts:['Accounts','key','#e8792b'],settings:['Backup','sliders','#8b5cf6'],defaulters:['Dues','alert','#e8792b'],payments:['Payment','card','#14a89a'],mine:['Your dues','heart','#e5484d'],history:['Receipt','file','#14a89a'],announcements:['Announcement','bell','#2f7df6']};
 function notes(){
  const a=[],add=(id,text,page,t)=>a.push({id,text,page,t});
  if(isAdmin()){(DB.sec||[]).filter(e=>e.sev!=='low').slice(0,5).forEach(e=>add(e.id,e.text,'security',e.t));
@@ -3022,6 +3029,7 @@ function notes(){
   DB.payments.filter(p=>!p.void&&p.by!==ME.id).slice(-4).reverse().forEach(p=>add('p'+p.id,p.name+' paid '+money(p.amount)+' for '+mlabel(p.month),'payments',p.date))}
  if(ME.contributes){const st=stats(ME);if(st.arrears)add('own'+curKey+st.unpaid.length,'You owe '+money(st.arrears)+' for '+st.unpaid.length+' month(s)','mine');
   st.pays.slice(-3).reverse().forEach(p=>add('r'+p.id,'Payment received for '+mlabel(p.month)+', receipt '+p.receipt,'history',p.date))}
+ window.wfNotes?.(add);
  DB.announcements.slice(0,4).forEach(x=>add('a'+x.id,x.title,'announcements',x.date));
  const gone=jget(goneKey(),[]);return a.filter(n=>!gone.includes(n.id))}
 const goneKey=()=>'erepaw_gone_'+ME.id;
@@ -3033,11 +3041,11 @@ function open(){
  const item=n=>{const[k,i,c]=KIND[n.page];return `<button type="button" class="ni ${seen.includes(n.id)?'':'new'}" style="--c:${c}" data-go="${n.page}" data-id="${esc(n.id)}"><i>${ic(i)}</i><small>${k}<em>${n.t?new Date(n.t).toLocaleDateString('en-GB',{day:'numeric',month:'short'}):''}</em></small><span>${esc(n.text)}</span></button>`};
  const group=(h,l)=>l.length?`<h4>${h}</h4>${l.map(item).join('')}`:'';
  d.innerHTML=`<header>Notifications<span>${fresh.length} new</span>${list.length?'<button type="button" data-clear>Clear all</button>':''}</header><div class="nl">${group('New',fresh)}${group('Earlier',list.filter(n=>seen.includes(n.id)))||(fresh.length?'':'<p style="padding:14px">You’re all caught up.</p>')}${window.Notification&&Notification.permission==='default'?'<button type="button" class="btn sm" data-dev>Turn on device alerts</button>':''}</div>`;
- document.body.appendChild(d);store.set(seenKey(),JSON.stringify(list.map(n=>n.id)));document.querySelector('.nbtn>b')?.remove()}
+ document.body.appendChild(d);store.set(seenKey(),JSON.stringify(list.map(n=>n.id)));document.querySelectorAll('.nbtn>b').forEach(b=>b.remove())}
 document.addEventListener('click',e=>{
  if(e.target.closest('.nbtn')){document.querySelector('.npop')?close():open();return}
  if(e.target.closest('[data-dev]')){Notification.requestPermission();close();return}
- if(e.target.closest('[data-clear]')){dismiss(notes().map(n=>n.id));close();document.querySelector('.nbtn>b')?.remove();open();return}
+ if(e.target.closest('[data-clear]')){dismiss(notes().map(n=>n.id));close();document.querySelectorAll('.nbtn>b').forEach(b=>b.remove());open();return}
  const go=e.target.closest('[data-go]');if(go){dismiss([go.dataset.id]);close();state.page=go.dataset.go;render();return}
  if(!e.target.closest('.npop'))close()});
 
@@ -3909,7 +3917,6 @@ if(sw&&prefs().on)reg().catch(()=>{});
 <script>(()=>{const app=document.getElementById('app');const run=()=>{const m=app.querySelector('#main');if(m&&ME&&!staff()&&state.page==='profile'&&!m.querySelector('.fm-out'))m.insertAdjacentHTML('beforeend','<button type="button" class="btn fm-out" data-act="logout" style="width:100%;margin-top:16px">Sign out</button>')};new MutationObserver(run).observe(app,{childList:true,subtree:true});run()})();</script>
 <style id="v31-fix">@media screen and (max-width:860px){
 html body #app .app>.side .nav button:is([data-p=accounts],[data-p=settings],[data-p=logs],[data-p=mine],[data-p=history]){display:flex!important}
-html body #app .app:has(>.v-bar [data-p=announcements]) header.top .nbtn{display:none!important}
 }</style>
 <style id="fin-css">.fin,.fin-w{display:none}
 @media screen and (max-width:860px){
@@ -4373,14 +4380,42 @@ function elig(u){const st=stats(u),c=cfg(),owed=st.past.length,
  checks=[[u.contributes&&u.active!==false,'Active contributing member'],[st.monthsPaid>=c.minMonths,`Paid months: ${st.monthsPaid} (at least ${c.minMonths} needed)`],[owed<=c.maxArrears,owed?`${owed} overdue month(s), ${money(owed*DB.settings.amount)}`:'No overdue months']];
  return{ok:checks.every(x=>x[0]),checks}}
 const open_=(uid,type)=>all().some(r=>r.userId===uid&&r.type===type&&['submitted','approved'].includes(r.status));
-const note=(r,text)=>{r.hist.push({t:new Date().toISOString(),by:ME.name,text});logAct(`Welfare request (${r.type}): ${text}`);save()};
+const note=(r,text)=>{r.hist.push({t:new Date().toISOString(),by:ME.name,text});logAct(`Welfare request (${r.type}): ${text}`);save();ping(`${r.type} request, ${money(r.amount)}: ${text}`)};
+async function ping(body){try{if(!('Notification'in window)||Notification.permission!=='granted')return;const o={body,tag:'erepaw-wf'},reg=await navigator.serviceWorker?.getRegistration();reg?reg.showNotification('EREPAW Welfare',o):new Notification('EREPAW Welfare',o)}catch(e){}}
+const ask=()=>{try{if(Notification.permission==='default')Notification.requestPermission()}catch(e){}};
+window.wfNotes=add=>all().forEach(r=>{const n=(uById(r.userId)||{}).name||'A member',own=r.userId===ME.id,last=r.hist.at(-1),t=(last?last.t:r.t).slice(0,10),id='wf'+r.id+r.status+(r.approvals||[]).length+(r.payout?'p':'');
+ if(own)add(id,`Your ${r.type} request: ${r.payout&&r.status==='approved'?'payout in progress':r.status==='approved'&&canPay(r)?'approved, you can now pay it':LABEL[r.status]}`,'welfare',t);
+ else if(r.status==='submitted'&&canApprove())add(id,`${n} requested ${money(r.amount)} for ${r.type}`,'welfare',t);
+ else if(r.status==='approved'&&canPay(r))add(id,`${n}: ${money(r.amount)} ${r.payout?'transfer awaiting confirmation':'approved, ready to pay'}`,'welfare',t);
+ else if(r.status==='paid'&&staff())add(id,`${money(r.amount)} paid out to ${n}`,'welfare',t)});
 const done=m=>{closeModal();render();toast(m,'ok')};
 const find=id=>all().find(r=>r.id===id);
 let view='open';
 /* only the administrator and the executives the administrator picks may approve or decline */
-const execs=()=>DB.users.filter(u=>u.role==='executive'&&u.active!==false);
-const approverIds=()=>DB.settings.approvers||execs().filter(u=>/^(chairman|chairperson|secretary)$/i.test((u.title||'').trim())).map(u=>u.id);
-const canApprove=()=>!!ME&&(isAdmin()||(ME.role==='executive'&&ME.active!==false&&approverIds().includes(ME.id)));
+const isTreas=u=>!!u&&u.role==='executive'&&u.active!==false&&(u.title||'').trim().toLowerCase()==='treasurer';
+const execs=()=>DB.users.filter(u=>u.role==='executive'&&u.active!==false&&!isTreas(u));
+/* only the Treasurer pays, never someone who approved it. She may pay her own request only once two other people have approved it */
+const twoOthers=r=>new Set((r.approvals||[]).map(a=>a.id).filter(id=>id!==r.userId)).size>=2;
+const selfPay=r=>!!ME&&r.userId===ME.id;
+const canPay=r=>!!ME&&isTreas(ME)&&!(r.approvals||[]).some(a=>a.id===ME.id)&&(!selfPay(r)||twoOthers(r));
+const selfNote=r=>selfPay(r)?` (Treasurer paid herself; approved by ${r.approvals.map(a=>a.name).join(' and ')})`:'';
+/* how often each category may be requested */
+const PER={year:'each calendar year','12m':'in any 12 months',ever:'in total'};
+const limitOf=type=>{const l=(cfg().limits||{})[type];return l&&{n:l.n,per:'ever'}};
+function used(uid,type,per,skip){const u=uById(uid),now=todayStr(),from=(+now.slice(0,4)-1)+now.slice(4);
+ const inside=d=>per==='ever'||(per==='year'?d.slice(0,4)===now.slice(0,4):d>from);
+ const linked=new Set(all().map(r=>r.expenseId).filter(Boolean));
+ const reqs=all().filter(r=>r.id!==skip&&r.userId===uid&&r.type===type&&['submitted','approved','paid'].includes(r.status)&&inside(r.t.slice(0,10)));
+ const direct=u?[...DB.expenses,...(DB.pendingPay||[])].filter(e=>!linked.has(e.id)&&e.category===type&&e.beneficiary===u.name&&inside(e.date)):[];
+ return reqs.length+direct.length}
+const atLimit=(uid,type,skip)=>{const l=limitOf(type);return!!l&&used(uid,type,l.per,skip)>=l.n};
+const ruleText=l=>l.n===1?'only once':`up to ${l.n} times`;
+window.wfLimit=(uid,type)=>atLimit(uid,type)?ruleText(limitOf(type)):'';
+const approverIds=()=>(DB.settings.approvers||execs().filter(u=>/^(chairman|chairperson|secretary)$/i.test((u.title||'').trim())).map(u=>u.id)).filter(id=>execs().some(u=>u.id===id));
+const canApprove=()=>!!ME&&ME.role==='executive'&&ME.active!==false&&approverIds().includes(ME.id);
+const canDecline=()=>!!ME&&(isAdmin()||canApprove());
+const signed=r=>(r.approvals||[]).filter(a=>approverIds().includes(a.id));
+window.wfApprover=canApprove;window.wfApproverIds=approverIds;
 const noRight=()=>toast('Only an approving executive or the Administrator can do this','bad');
 
 window.wfCard=()=>{if(!ME)return'';const n=all().filter(r=>r.status==='submitted'&&r.userId!==ME.id).length;
@@ -4392,8 +4427,8 @@ window.wfCard=()=>{if(!ME)return'';const n=all().filter(r=>r.status==='submitted
 function card(r){const u=uById(r.userId)||{name:'Removed member'},own=r.userId===ME.id,i={submitted:0,approved:1,paid:2}[r.status];
  const b=(a,l,c='')=>`<button type="button" class="wq-btn ${c}" data-act="${a}" data-id="${esc(r.id)}">${l}</button>`;
  let acts='';
- if(r.status==='submitted'&&canApprove()&&!own)acts+=b('wfApprove','Approve','go')+b('wfDecline','Decline','no');
- if(r.status==='approved'&&canRecord()&&!own)acts+=b('wfPay','Mark as paid','go');
+ if(r.status==='submitted'&&!own){if(canApprove()&&!signed(r).some(a=>a.id===ME.id))acts+=b('wfApprove','Approve','go');if(canDecline())acts+=b('wfDecline','Decline','no')}
+ if(r.status==='approved'&&canPay(r))acts+=r.payout?b('wfCheck','Check transfer status','go'):(CFG.payouts?b('wfSend','Send to mobile money','go'):'')+b('wfPay',CFG.payouts?'Paid another way':'Mark as paid',CFG.payouts?'':'go');
  if(r.status==='submitted'&&own)acts+=b('wfCancel','Cancel request','no');
  acts+=b('wfView','View details');
  const ini=u.name.split(/\s+/).map(w=>w[0]||'').slice(0,2).join('').toUpperCase();
@@ -4405,7 +4440,9 @@ function card(r){const u=uById(r.userId)||{name:'Removed member'},own=r.userId==
  <div class="wq-who"><i aria-hidden="true">${esc(ini)}</i><div><b>${esc(u.name)}${own?' (you)':''}</b><small>${esc(u.title||(u.role==='executive'?'Executive':'Contributor'))}</small></div></div>
  ${r.note?`<p class="wq-note">${esc(r.note)}</p>`:''}
  ${i===undefined?'':`<ol class="wq-steps">${['Submitted','Approved','Paid'].map((l,k)=>`<li class="${k<=i?'on':''}">${l}</li>`).join('')}</ol>`}
- ${r.status==='submitted'?`<small class="wq-wait">Can be approved by ${esc([...who,'the Administrator'].join(', '))}</small>`:''}
+ ${r.status==='approved'&&!r.payout?`<small class="wq-wait">${own&&canPay(r)?'Approved. You can now pay yourself':DB.users.some(isTreas)?'Waiting for the Treasurer to pay':'No Treasurer account yet. The Administrator must set an executive’s title to Treasurer'}</small>`:''}
+ ${r.payout&&r.status==='approved'?'<small>Mobile money transfer started. Waiting for confirmation.</small>':''}
+ ${r.status==='submitted'?`<small class="wq-wait">${signed(r).length} of 2 approvals${signed(r).length?' ('+esc(signed(r).map(a=>a.name).join(', '))+')':''}. Approvers: ${esc(who.join(', ')||'none chosen yet')}</small>`:''}
  <footer>${acts}</footer></article>`}
 
 PAGES.welfare=()=>{
@@ -4416,52 +4453,95 @@ PAGES.welfare=()=>{
  ${DB.settings.welfare?'':`<div class="alert"><div><b>These are example rules.</b> ${isAdmin()?'Set your association’s own rules before using them.':'The administrator has not confirmed them yet.'}</div></div>`}
  <div class="wf-bar">${staff()||e&&e.ok?'<button type="button" class="btn primary" data-act="wfNew">New request</button>':''}${staff()?`<button type="button" class="btn" data-act="wfToggle">${view==='open'?'Show all requests':'Show open only'}</button>`:''}${isAdmin()?'<button type="button" class="btn" data-act="wfRules">Categories and rules</button><button type="button" class="btn" data-act="wfApprovers">Choose approvers</button>':''}</div>
  <div class="wf-grid">${list.slice().sort((a,b)=>b.t.localeCompare(a.t)).map(card).join('')||'<p class="muted">No requests to show.</p>'}</div>
- <section class="wf-box"><b>Support amounts</b><p class="muted">After ${c.minMonths} paid months, with no more than ${c.maxArrears} overdue.</p>${Object.entries(c.benefits).map(([k,v])=>`<div class="wf-top" style="padding:6px 0"><span>${esc(k)}</span><b>${money(v)}</b></div>`).join('')}</section></div>`};
+ <section class="wf-box"><b>Support amounts</b><p class="muted">After ${c.minMonths} paid months, with no more than ${c.maxArrears} overdue.</p>${Object.entries(c.benefits).map(([k,v])=>`<div class="wf-top" style="padding:6px 0"><span>${esc(k)}<small class="muted" style="display:block">${limitOf(k)?ruleText(limitOf(k)):'No limit on requests'}</small></span><b>${money(v)}</b></div>`).join('')}</section></div>`};
 
 function shrink(file){return new Promise((res,rej)=>{const url=URL.createObjectURL(file),im=new Image();im.onload=()=>{const k=Math.min(1,1000/Math.max(im.width,im.height)),c=document.createElement('canvas');c.width=im.width*k;c.height=im.height*k;const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(url);res(c.toDataURL('image/jpeg',.65))};im.onerror=()=>{URL.revokeObjectURL(url);rej(new Error('That file is not a readable photo'))};im.src=url})}
 const form=(name,title,body,btn,id='')=>modal(`${mhead(title)}<form data-form="${name}" data-id="${esc(id)}"><div class="mb wf-form">${body}</div><div class="mf"><button type="button" class="btn" data-act="closeModal">Close</button><button type="submit" class="btn primary">${btn}</button></div></form>`);
+const sheet=()=>$('#modal-root .overlay')?.classList.add('wfs');
+const tiles=(name,list,on)=>`<div class="wf-tiles">${list.map(([v,l,sub])=>`<label><input type="radio" name="${name}" value="${esc(v)}" ${v===on?'checked':''} required><b>${esc(l)}</b>${sub?`<small>${sub}</small>`:''}</label>`).join('')}</div>`;
+const NETS3=[['mtn','MTN MoMo'],['vod','Telecel Cash'],['atl','AT Money']];
 
 let busy=false;
 Object.assign(forms,{
- async wfNew(f){if(busy)return;const fd=new FormData(f),uid=staff()?fd.get('user'):ME.id,u=uById(uid),type=fd.get('type');
+ async wfNew(f){if(busy)return;ask();const fd=new FormData(f),phone=String(fd.get('phone')).replace(/\s/g,''),net=fd.get('net'),uid=staff()?fd.get('user'):ME.id,u=uById(uid),type=fd.get('type');
   if(!u||!Object.hasOwn(cfg().benefits,type))return toast('Choose a member and a type of support','err');
   if(!elig(u).ok)return toast(u.name+' does not qualify yet','err');
+  if(!/^0\d{9}$/.test(phone))return toast('Enter a 10-digit number starting with 0','err');
   if(open_(uid,type))return toast('A request of this type is already open','err');
+  if(atLimit(uid,type))return toast(`Limit reached: ${type} can be requested ${ruleText(limitOf(type))}`,'err');
+  const momoName=String(fd.get('momoName')||'').trim();if(!momoName)return toast('Enter the name on the MoMo account','err');
   busy=true;try{let proof='';const file=fd.get('proof');
    if(file&&file.size){try{const img=await(await fetch(await shrink(file))).blob();proof=(await srv('photo',{method:'POST',headers:{'Content-Type':'image/jpeg'},body:img})).id}catch(e){return toast(e.message,'err')}if(!ME)return}
-   const r={id:gid(),userId:uid,type,amount:cfg().benefits[type],eventDate:fd.get('eventDate'),note:String(fd.get('note')).trim(),proof,status:'submitted',t:new Date().toISOString(),hist:[]};
+   const r={id:gid(),userId:uid,type,amount:cfg().benefits[type],eventDate:fd.get('eventDate'),note:String(fd.get('note')).trim(),proof,phone,net,momoName,status:'submitted',t:new Date().toISOString(),hist:[]};
    all().unshift(r);note(r,uid===ME.id?'Submitted':'Submitted for '+u.name);done('Request submitted')}finally{busy=false}},
- wfDecline(f){const r=find(f.dataset.id),why=String(new FormData(f).get('why')).trim();if(!r||r.status!=='submitted'||!canApprove()||r.userId===ME.id)return noRight();if(!why)return toast('Give a reason','err');r.status='declined';note(r,'Declined: '+why);done('Request declined')},
- wfApprovers(f){if(!isAdmin())return denied();const ok=execs().map(u=>u.id);DB.settings.approvers=new FormData(f).getAll('ap').filter(id=>ok.includes(id));logAct('Changed who can approve welfare requests');save();done('Approvers saved')},
+ wfDecline(f){const r=find(f.dataset.id),why=String(new FormData(f).get('why')).trim();if(!r||r.status!=='submitted'||!canDecline()||r.userId===ME.id)return noRight();if(!why)return toast('Give a reason','err');r.status='declined';note(r,'Declined: '+why);done('Request declined')},
+ wfApprovers(f){if(!isAdmin())return denied();const ok=execs().map(u=>u.id);const pick=new FormData(f).getAll('ap').filter(id=>ok.includes(id));if(pick.length<2)return toast('Choose at least two executives','err');DB.settings.approvers=pick;logAct('Changed who can approve welfare requests');save();done('Approvers saved')},
  wfRules(f){if(!isAdmin())return denied();const fd=new FormData(f),num=k=>Math.max(0,Number(fd.get(k))||0),vals=fd.getAll('bv'),list=fd.getAll('bn').map((n,k)=>[String(n).trim(),+vals[k]]),seen=new Set(['admin','__new','__proto__']);
   for(const [n,v] of list){if(!n||!(v>0))return toast('Give every category a name and an amount','err');if(seen.has(n.toLowerCase()))return toast(`"${n}" is repeated or reserved`,'err');seen.add(n.toLowerCase())}
   if(!list.length)return toast('Keep at least one category','err');
-  DB.settings.welfare={minMonths:Math.floor(num('min')),maxArrears:Math.floor(num('arr')),benefits:Object.fromEntries(list)};logAct('Changed welfare categories and rules');save();done('Saved')}
+  const max=fd.getAll('bl');if(max.some(m=>m!==''&&!(Number.isInteger(+m)&&+m>0)))return toast('A limit must be a whole number, or blank','err');
+  const limits=Object.fromEntries(list.flatMap(([n],k)=>max[k]!==''?[[n,{n:+max[k],per:'ever'}]]:[]));
+  DB.settings.welfare={minMonths:Math.floor(num('min')),maxArrears:Math.floor(num('arr')),benefits:Object.fromEntries(list),limits};logAct('Changed welfare categories and rules');save();done('Saved')}
 });
 Object.assign(actions,{
  wfToggle(){view=view==='open'?'all':'open';render()},
  wfNew(){const who=staff()?`<label>Who is this for?<select name="user" required>${ME.contributes?`<option value="${esc(ME.id)}">Myself${elig(ME).ok?'':' (not eligible)'}</option>`:''}<option value="">Choose a member</option>${DB.users.filter(u=>u.id!==ME.id&&u.contributes&&u.active!==false).map(u=>`<option value="${esc(u.id)}">${esc(u.name)}${elig(u).ok?'':' (not eligible)'}</option>`).join('')}</select></label>`:'';
-  form('wfNew','New welfare request',`${who}<label>Type of support<select name="type">${Object.entries(cfg().benefits).map(([k,v])=>`<option value="${esc(k)}">${esc(k)}, ${money(v)}</option>`).join('')}</select></label><label>Date of the event<input type="date" name="eventDate" required></label><label>What happened<textarea name="note" rows="3" maxlength="500" required></textarea></label>${CFG.photos?'<label>Photo of proof (optional)<input type="file" name="proof" accept="image/*"></label>':''}`,'Submit request')},
+  form('wfNew','New welfare request',`${who}<b>What do you need support for?</b>${tiles('type',Object.entries(cfg().benefits).map(([k,v])=>{const l=limitOf(k);return[k,k,money(v)+(l?`<br>${staff()?ruleText(l):`${used(ME.id,k,l.per)} of ${l.n} used`}`:'')]}),Object.keys(cfg().benefits)[0])}<label>Date of the event<input type="date" name="eventDate" required></label><label>What happened<textarea name="note" rows="3" maxlength="500" required></textarea></label>${CFG.photos?'<label>Photo of proof (optional)<input type="file" name="proof" accept="image/*"></label>':''}<b>Where should the money go?</b>${tiles('net',NETS3,'mtn')}<label>Mobile money number<input name="phone" type="tel" inputmode="numeric" value="${staff()?'':esc(ME.phone||'')}" placeholder="0241234567" required></label><label>Name on the MoMo account<input name="momoName" maxlength="60" autocomplete="off" placeholder="As registered on this number" required></label>`,'Submit request');sheet();momo()},
  wfView(d){const r=find(d.id);if(!r||!(staff()||r.userId===ME.id))return;
-  modal(`${mhead(esc(r.type)+' request')}<div class="mb wf-form"><b>${esc((uById(r.userId)||{}).name||'Removed member')}, ${money(r.amount)}</b><div>Event date: ${r.eventDate?fdate(r.eventDate):'Not given'}</div><div>${esc(r.note)}</div>${okImg(r.proof)?`<img class="wf-proof" src="${isUp(r.proof)?'data:,':r.proof}" alt="Proof attached to this request">${staff()&&!['submitted','approved'].includes(r.status)?`<button type="button" class="btn sm" data-act="wfDrop" data-id="${esc(r.id)}">Remove photo</button>`:''}`:''}<div>${r.hist.map(h=>`<p class="sm"><b>${esc(h.text)}</b><br><span class="muted">${esc(h.by)}, ${esc(new Date(h.t).toLocaleString('en-GB'))}</span></p>`).join('')}</div></div>`);
+  modal(`${mhead(esc(r.type)+' request')}<div class="mb wf-form"><b>${esc((uById(r.userId)||{}).name||'Removed member')}, ${money(r.amount)}</b><div>Event date: ${r.eventDate?fdate(r.eventDate):'Not given'}</div>${r.phone?`<div>Pay to: ${esc(MM[r.net]||'')} ${esc(r.phone)}${r.momoName?`, name: <b>${esc(r.momoName)}</b>`:''}</div>`:''}<div>${esc(r.note)}</div>${okImg(r.proof)?`<img class="wf-proof" src="${isUp(r.proof)?'data:,':r.proof}" alt="Proof attached to this request">${staff()&&!['submitted','approved'].includes(r.status)?`<button type="button" class="btn sm" data-act="wfDrop" data-id="${esc(r.id)}">Remove photo</button>`:''}`:''}<div>${r.hist.map(h=>`<p class="sm"><b>${esc(h.text)}</b><br><span class="muted">${esc(h.by)}, ${esc(new Date(h.t).toLocaleString('en-GB'))}</span></p>`).join('')}</div></div>`);
   if(isUp(r.proof))srv('photo?request='+encodeURIComponent(r.id)).then(b=>{const i=document.querySelector('.wf-proof');if(!i)return;const u=URL.createObjectURL(b);i.onload=()=>URL.revokeObjectURL(u);i.src=u}).catch(e=>{const i=document.querySelector('.wf-proof');if(i)i.replaceWith(Object.assign(document.createElement('p'),{className:'muted',textContent:e.message}))})},
  async wfDrop(d){const r=find(d.id);if(!r||!staff())return denied();if(isUp(r.proof))try{await srv('photo?request='+encodeURIComponent(r.id),{method:'DELETE'})}catch(e){return toast(e.message,'err')}r.proof='';note(r,'Photo removed');done('Photo removed')},
  wfApprove(d){const r=find(d.id);if(!r||r.status!=='submitted'||!canApprove()||r.userId===ME.id)return noRight();const u=uById(r.userId);if(!u)return;
-  confirmBox('Approve this request?',`${esc(u.name)}, ${esc(r.type)}, ${money(r.amount)}.${elig(u).ok?'':' <b>This member no longer meets the rules.</b>'}`,()=>{if(r.status!=='submitted'||!canApprove())return;r.status='approved';note(r,'Approved');done('Request approved')},'Approve')},
+  confirmBox('Approve this request?',`${esc(u.name)}, ${esc(r.type)}, ${money(r.amount)}.${r.momoName?` MoMo: ${esc(r.phone)}, ${esc(r.momoName)}.`:''}${elig(u).ok?'':' <b>This member no longer meets the rules.</b>'}${atLimit(r.userId,r.type,r.id)?' <b>This goes over the request limit for this category.</b>':''}`,()=>{if(r.status!=='submitted'||!canApprove()||signed(r).some(a=>a.id===ME.id))return;r.approvals=[...signed(r),{id:ME.id,name:ME.name}];const n=r.approvals.length;if(n>=2)r.status='approved';note(r,n>=2?'Approved (2 of 2)':'First approval (1 of 2)');done(n>=2?'Request approved':'Recorded. One more executive must approve')},'Approve')},
  wfDecline(d){form('wfDecline','Decline request','<label>Reason (the member will see it)<textarea name="why" rows="3" maxlength="300" required></textarea></label>','Decline request',d.id)},
  wfCancel(d){const r=find(d.id);if(!r||r.status!=='submitted'||r.userId!==ME.id)return;confirmBox('Cancel this request?','You can submit a new one later.',()=>{r.status='cancelled';note(r,'Cancelled');done('Request cancelled')},'Cancel request')},
- wfPay(d){const r=find(d.id);if(!r||r.status!=='approved'||!canRecord()||r.userId===ME.id)return denied();const u=uById(r.userId);if(!u)return;
-  if(fundStats().bal<r.amount)return toast('The fund balance is too low for this payment','err');
-  confirmBox('Record this payment?',`Confirm that ${money(r.amount)} has been given to ${esc(u.name)}. It will be added to Welfare Payouts.`,()=>{if(r.status!=='approved')return;const id=gid();DB.expenses.push({id,office:u.office||'',date:todayStr(),category:r.type,beneficiary:u.name,amount:r.amount,note:'Welfare request',by:ME.name});r.status='paid';r.expenseId=id;note(r,'Paid');done('Payment added to Welfare Payouts')},'Yes, record it')},
- wfApprovers(){if(!isAdmin())return denied();const on=approverIds();form('wfApprovers','Choose approvers',`<p class="muted sm">Ticked executives can approve or decline requests, but never their own. The Administrator always can.</p>${execs().map(u=>`<label class="wq-pick"><input type="checkbox" name="ap" value="${esc(u.id)}" ${on.includes(u.id)?'checked':''}><span>${esc(u.name)}<small class="muted"> ${esc(u.title||'Executive')}</small></span></label>`).join('')||'<p>No active executives yet.</p>'}`,'Save approvers')},
- wfRules(){if(!isAdmin())return denied();const c=cfg();form('wfRules','Categories and rules',`<b>Support categories</b><div id="wqCats">${Object.entries(c.benefits).map(([k,v])=>catRow(k,v)).join('')}</div><button type="button" class="btn" data-act="wfAddCat">Add category</button><label>Paid months needed<input type="number" name="min" min="0" value="${+c.minMonths}" required></label><label>Overdue months allowed<input type="number" name="arr" min="0" value="${+c.maxArrears}" required></label>`,'Save changes')},
+ wfPay(d){const r=find(d.id);if(!r||r.status!=='approved'||r.payout||!canPay(r))return denied();const u=uById(r.userId);if(!u)return;
+  if(fundStats().bal-held()<r.amount)return toast('The fund balance is too low for this payment','err');
+  confirmBox('Record this payment?',`Confirm that ${money(r.amount)} has been given to ${esc(u.name)}${r.phone?` (${esc(MM[r.net]||'')} ${esc(r.phone)})`:''}. It will be added to Welfare Payouts.`,()=>{if(r.status!=='approved')return;const id=gid();DB.expenses.push({id,office:u.office||'',date:todayStr(),category:r.type,beneficiary:u.name,amount:r.amount,note:'Welfare request'+selfNote(r),by:ME.name,requestId:r.id});r.status='paid';r.expenseId=id;note(r,'Paid'+selfNote(r));done('Payment added to Welfare Payouts')},'Yes, record it')},
+ wfApprovers(){if(!isAdmin())return denied();const on=approverIds();form('wfApprovers','Choose approvers',`<p class="muted sm">Choose at least two. They approve welfare requests (two needed) and payouts (one, who did not record it). The Administrator can decline but not approve. The Treasurer is not listed, because the Treasurer only pays.</p>${execs().map(u=>`<label class="wq-pick"><input type="checkbox" name="ap" value="${esc(u.id)}" ${on.includes(u.id)?'checked':''}><span>${esc(u.name)}<small class="muted"> ${esc(u.title||'Executive')}</small></span></label>`).join('')||'<p>No active executives yet.</p>'}`,'Save approvers')},
+ wfRules(){if(!isAdmin())return denied();const c=cfg();form('wfRules','Categories and rules',`<b>Support categories</b><div id="wqCats">${Object.entries(c.benefits).map(([k,v])=>catRow(k,v,limitOf(k))).join('')}</div><button type="button" class="btn" data-act="wfAddCat">Add category</button><label>Paid months needed<input type="number" name="min" min="0" value="${+c.minMonths}" required></label><label>Overdue months allowed<input type="number" name="arr" min="0" value="${+c.maxArrears}" required></label>`,'Save changes')},
  wfAddCat(){$('#wqCats').insertAdjacentHTML('beforeend',catRow('',''));$('#wqCats').lastElementChild.querySelector('input').focus()},
  wfDelCat(d,t){t.closest('.wq-cat').remove()}
 });
-const catRow=(k,v)=>`<div class="wq-cat"><input name="bn" aria-label="Category name" placeholder="Category name" maxlength="40" value="${esc(k)}" required><input name="bv" aria-label="Amount in GH₵" placeholder="GH₵" type="number" min="0.01" step="0.01" value="${esc(String(v))}" required><button type="button" class="btn" data-act="wfDelCat" aria-label="Remove category">✕</button></div>`;
+/* registered MoMo name, looked up with Paystack by the site's server. Never guessed */
+let seq=0,timer;
+function momo(){const i=$('.wfs input[name=phone]');if(!i)return;
+ let box=$('.momo');if(!box){box=document.createElement('div');box.className='momo';box.setAttribute('role','status');i.closest('label').after(box)}
+ const phone=i.value.replace(/\s/g,''),net=$('.wfs input[name=net]:checked')?.value,n=++seq,field=$('.wfs input[name=momoName]');
+ clearTimeout(timer);box.className='momo';
+ if(!CFG.pay||!/^0\d{9}$/.test(phone)){box.hidden=true;return}box.hidden=false;
+ box.textContent='Checking the registered name…';
+ timer=setTimeout(async()=>{try{const j=await srv(`pay/name?number=${phone}&net=${net}`);if(n!==seq)return;box.className='momo ok';box.textContent='✓ '+j.name;if(field&&(!field.value.trim()||field.dataset.auto===field.value)){field.value=j.name;field.dataset.auto=j.name}}
+  catch(e){if(n===seq){box.className='momo';box.textContent='The registered name could not be checked. Make sure the number and network are right.'}}},600)}
+document.addEventListener('input',e=>{if(e.target.matches('.wfs input[name=phone]'))momo()});
+document.addEventListener('change',e=>{if(e.target.matches('.wfs input[name=net]'))momo()});
+
+/* mobile money payouts. The server checks the approvals, the amount and the payout key, sends the money and saves the result */
+const MM={mtn:'MTN Mobile Money',vod:'Telecel Cash',atl:'AT Money'};
+const held=()=>all().reduce((a,r)=>a+(r.status==='approved'&&r.payout?r.amount:0),0);
+let sending=false;
+const mayPay=r=>!!r&&r.status==='approved'&&canPay(r);
+const OUT={success:'Payout sent and recorded',failed:'Transfer failed. Nothing was recorded',otp:'Paystack is asking for a code. Confirm it in your Paystack dashboard, then check again'};
+const keyBox='<label>Payout key<input type="password" name="key" autocomplete="off" required></label>';
+const out=(path,key,b)=>srv(path,{method:'POST',headers:{'Content-Type':'application/json','X-Payout-Key':key},body:JSON.stringify(b)});
+Object.assign(actions,{
+ wfSend(d){const r=find(d.id);if(!mayPay(r)||r.payout||!CFG.payouts)return denied();const u=uById(r.userId);if(!u)return;
+  form('wfSend','Send '+money(r.amount),`${testing()?'<p class="alert">Test mode: no money is sent.</p>':''}<b>To ${esc(u.name)}</b>${r.momoName?`<p class="sm">Name given for ${esc(r.phone)}: <b>${esc(r.momoName)}</b></p>`:''}<div class="pamt"><span>Amount</span><b>${money(r.amount)}</b></div>${tiles('net',selfPay(r)?NETS3.filter(n=>n[0]===(r.net||'mtn')):NETS3,r.net||'mtn')}<label>Mobile money number<input name="phone" type="tel" inputmode="numeric" value="${esc(r.phone||u.phone||'')}" placeholder="0241234567" ${selfPay(r)?'readonly':''} required></label>${selfPay(r)?'<p class="muted sm">This is your own request, so the money can only go to the number that was approved.</p>':''}${keyBox}<label class="wq-pick"><input type="checkbox" required><span>I have checked the name and number</span></label>`,'Send money',r.id);sheet();momo()},
+ wfCheck(d){const r=find(d.id);if(!mayPay(r)||!r.payout)return denied();
+  return srv('payout/status?request='+encodeURIComponent(r.id)).then(j=>toast(OUT[j.status]||'Still processing. Check again shortly',j.status==='failed'?'err':'ok'),e=>toast(e.message,'err'))}
+});
+Object.assign(forms,{
+ async wfSend(f){const r=find(f.dataset.id);if(sending||!mayPay(r)||r.payout)return;
+  const fd=new FormData(f),phone=String(fd.get('phone')).replace(/\s/g,'');
+  if(!/^0\d{9}$/.test(phone))return toast('Enter a 10-digit number starting with 0','err');
+  if(fundStats().bal-held()<r.amount)return toast('The fund balance is too low for this payment','err');
+  sending=true;try{const j=await out('payout',String(fd.get('key')||''),{requestId:r.id,net:fd.get('net'),phone});closeModal();toast(OUT[j.status]||'Transfer started. Tap Check transfer status in a moment',j.status==='failed'?'err':'ok')}
+  catch(e){toast(e.message,'err')}finally{sending=false}}
+});
+const catRow=(k,v,l)=>`<div class="wq-cat" style="flex-wrap:wrap"><input name="bn" aria-label="Category name" placeholder="Category name" maxlength="40" value="${esc(k)}" required><input name="bv" aria-label="Amount in GH₵" placeholder="GH₵" type="number" min="0.01" step="0.01" value="${esc(String(v))}" required><button type="button" class="btn" data-act="wfDelCat" aria-label="Remove category">✕</button><div style="display:flex;gap:8px;flex-basis:100%;margin-bottom:10px"><input name="bl" type="number" min="1" step="1" aria-label="Times a member can request this" placeholder="Times a member can request this (blank = no limit)" value="${l?l.n:''}" style="flex:1;min-width:0"></div></div>`;
 
 /* payouts: support goes only to eligible members and executives; running costs (Admin) stay free text */
-const eligible=()=>DB.users.filter(u=>u.contributes&&u.active!==false&&elig(u).ok);
+const eligible=()=>DB.users.filter(u=>u.contributes&&u.active!==false&&!isTreas(u)&&elig(u).ok);
 function payee(){const cat=$('#expCat'),old=$('#expBen');if(!cat||!old)return;
  const free=cat.value==='Admin',list=eligible(),el=document.createElement(free?'input':'select');
  el.id='expBen';el.name='beneficiary';el.required=true;
@@ -4473,7 +4553,10 @@ actions.addExp=(...a)=>{addExp0(...a);const cat=$('#expCat');if(!cat)return;
  cat.innerHTML=[...new Set([...Object.keys(cfg().benefits),'Admin'])].map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');payee()};
 document.addEventListener('change',e=>{if(e.target.id==='expCat')payee()});
 const expense0=forms.expense;
-forms.expense=f=>{const fd=new FormData(f);if(fd.get('category')!=='Admin'&&!eligible().some(u=>u.name===fd.get('beneficiary')))return toast('Choose an eligible member or executive','err');return expense0(f)};
+forms.expense=f=>{const fd=new FormData(f),who=String(fd.get('beneficiary')||'').trim().toLowerCase(),to=DB.users.find(u=>u.name.trim().toLowerCase()===who);
+ if(to&&isTreas(to))return toast('The Treasurer can only be paid through an approved welfare request','err');
+ const over=to&&window.wfLimit(to.id,fd.get('category'));if(over)return toast(`Limit reached: ${fd.get('category')} is allowed ${over}`,'err');
+ if(fd.get('category')!=='Admin'&&!eligible().some(u=>u.name===fd.get('beneficiary')))return toast('Choose an eligible member or executive','err');return expense0(f)};
 
 const N=navItems;navItems=()=>{const a=N(),at=a.findIndex(x=>x[0]===(staff()?'expenses':'history'));a.splice(at+1,0,['welfare','Welfare Requests','heart']);return a};
 TITLES.welfare='Welfare Requests';
@@ -4704,5 +4787,43 @@ new MutationObserver(ensure).observe(root,{childList:true,subtree:true,attribute
 /* only the text changes each second, so nothing else on screen is rebuilt */
 setInterval(()=>{const t=clock();root.querySelectorAll('.idl .tm').forEach(e=>e.firstChild.nodeValue=t)},1000);ensure()})();
 </script>
+<style id="wfs-css">
+.overlay.wfs{padding:0;display:grid;place-items:center}
+.wfs .modal{display:flex;flex-direction:column;width:min(440px,100%);height:min(720px,100dvh);max-height:100dvh;margin:0;border-radius:24px;overflow:hidden;padding:0;background:var(--card)}
+.wfs .modal>:first-child{background:var(--g);color:#fff;padding:18px;margin:0}.wfs .modal>:first-child *{color:#fff}.wfs .modal>:first-child button{background:#ffffff26;border:0}
+.wfs form{display:flex;flex-direction:column;flex:1;min-height:0}.wfs .mb{flex:1;overflow:auto;align-content:start;padding:18px}
+.wfs .mf{display:flex;gap:10px;padding:14px 18px calc(14px + env(safe-area-inset-bottom,0px));border-top:1px solid var(--line)}.wfs .mf .btn{height:50px;justify-content:center}.wfs .mf .primary{flex:1}
+.wf-tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.wf-form .wf-tiles label{position:relative;display:grid;justify-items:center;align-content:center;gap:2px;min-height:62px;padding:8px 4px;text-align:center;border:2px solid var(--line2);border-radius:14px;cursor:pointer}
+.wf-form .wf-tiles input{position:absolute;opacity:0;width:1px;height:1px}
+.wf-form .wf-tiles label:has(:checked){background:var(--g);border-color:transparent;color:#fff}.wf-tiles label:has(:checked) small{color:#fff}.wf-tiles label:has(:focus-visible){outline:3px solid var(--gold)}
+.momo{padding:12px 14px;border-radius:14px;background:var(--warn-soft);color:var(--warn);font-weight:700;font-size:13px}
+.momo.ok{background:#10a37422;color:#0f9d6b;font-size:16px}.momo.bad{color:var(--bad)}.momo small{display:block;font-size:11.5px;font-weight:600;opacity:.8}.momo input{display:block;width:100%;box-sizing:border-box;margin:8px 0}
+@media(max-width:860px){.wfs .modal{width:100%;height:100dvh;border-radius:0}}
+</style>
+<style>@media screen and (max-width:860px){html body #app .fin .fin-h .nbtn{position:relative;flex:none;display:grid;place-items:center;width:44px;height:44px;border-radius:15px;background:color-mix(in srgb,var(--brand) 11%,transparent);color:var(--brand)}}</style>
+<style>/* phone: the notification bell shows on the home screen only */@media screen and (max-width:860px){html body #app .nbtn{display:none!important}html body #app .app>.fin .fin-h:not(:has(>.bk))>.nbtn{display:grid!important}}</style>
+<style>@media screen and (max-width:860px){html body #app .app>.fin .fin-h:has(>h1>.idl)>.nbtn{position:absolute;top:calc(8px + env(safe-area-inset-top));right:calc(5vw + 52px);width:34px;height:34px;min-height:0;padding:0;border-radius:12px}}</style>
+<script>(()=>{const app=document.getElementById('app');
+/* copy the header bell into the phone screen headers */
+const bell=()=>{const src=app.querySelector('header.top .nbtn');if(!src)return;app.querySelectorAll('.fin-h').forEach(h=>{if(!h.querySelector('.nbtn'))h.append(src.cloneNode(true))})};
+new MutationObserver(bell).observe(app,{childList:true,subtree:true});bell();
+/* service worker, needed for install and phone alerts */
+if('serviceWorker'in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{})})();</script>
+<script>(()=>{
+/* a payout counts only after a second person approves it */
+const Q=()=>DB.pendingPay;
+const can=x=>window.wfApprover()&&x.byId!==ME.id&&x.beneficiary!==ME.name;
+const btn=(a,l,id,c='')=>`<button type="button" class="btn sm ${c}" data-act="${a}" data-id="${esc(id)}">${l}</button>`;
+const P=PAGES.expenses;
+PAGES.expenses=()=>{if(!staff())return P();
+ return `<div class="card" style="margin-bottom:16px"><h3>Payouts waiting for approval (${Q().length})</h3>${Q().map(x=>`<div style="padding:10px 0;border-top:1px solid #8883"><b>${money(x.amount)}</b> to ${esc(x.beneficiary||x.category)}<div class="muted sm">${esc(x.category)}, recorded by ${esc(x.by)}</div><div style="display:flex;gap:8px;margin-top:6px">${can(x)?btn('payOk','Approve',x.id,'primary'):''}${can(x)||x.byId===ME.id||isAdmin()?btn('payNo','Reject',x.id):''}</div></div>`).join('')||'<p class="muted">Nothing waiting.</p>'}</div>`+P()};
+actions.payOk=d=>{const x=Q().find(e=>e.id===d.id);if(!x||!can(x))return toast('Another approving executive must do this','err');
+ confirmBox('Approve this payout?',`${money(x.amount)} to ${esc(x.beneficiary||x.category)}.`,()=>{if(!Q().includes(x)||!can(x))return;if(fundStats().bal<+x.amount)return toast('The fund balance is too low','err');
+  DB.pendingPay=Q().filter(e=>e!==x);DB.expenses.push({...x,approvedBy:ME.name,okBy:ME.id});logAct('Approved payout of '+money(x.amount));save();closeModal();render();toast('Payout approved','ok')},'Approve')};
+actions.payNo=d=>{const x=Q().find(e=>e.id===d.id);if(!x||!(can(x)||x.byId===ME.id||isAdmin()))return;
+ confirmBox('Reject this payout?','It will be removed and not counted.',()=>{DB.pendingPay=Q().filter(e=>e!==x);logAct('Rejected payout of '+money(x.amount));save();closeModal();render()},'Reject')};
+const N=window.wfNotes;window.wfNotes=a=>{N?.(a);Q().forEach(x=>{if(can(x))a('pay'+x.id,'Payout of '+money(x.amount)+' needs your approval','expenses',x.date)})};
+if(ME)render()})();</script>
 </body>
 </html>

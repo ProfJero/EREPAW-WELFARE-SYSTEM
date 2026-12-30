@@ -26,11 +26,20 @@ Publishing replaces the project's current rules. If another app uses this projec
 
 Members see **Pay my dues** once `PAYSTACK_SECRET_KEY` is set. `server/api.js` works out the amount, opens the payment with Paystack, checks the result with Paystack and only then saves the payment and receipt. The browser is never trusted with any of that. The member pays on Paystack's own page, which `public/index.html` shows in a frame using Paystack's official script (`js.paystack.co/v2/inline.js`). If the frame cannot open, a button opens the same page in full.
 
-1. Cloudflare → Workers & Pages → `erepaw` → Settings → Variables and Secrets → add the **secret** `PAYSTACK_SECRET_KEY`, then redeploy.
-2. Paystack → Settings → API Keys & Webhooks → webhook URL: `https://erepaw.pages.dev/api/pay/webhook`. Without it, payments are still confirmed when the member checks, or next signs in.
+1. Cloudflare → Workers & Pages → `erepaw` → Settings → Variables and Secrets: add the **secrets** below, then redeploy (new values do nothing until then).
+   - `PAYSTACK_SECRET_KEY`: the live key (`sk_live_…`).
+   - `PAYSTACK_TEST_SECRET_KEY`: the test key (`sk_test_…`). Optional, and can stay there for good.
+2. Paystack → Settings → API Keys & Webhooks: set `https://erepaw.pages.dev/api/pay/webhook` as both the live and the test webhook URL.
 
-A test key (`sk_test_…`) shows a test banner. Test payments are saved like real ones but marked TEST, so every dashboard can be checked; an admin clears them with **Remove test payments** before going live.
+**Testing:** with both keys set, the admin turns on **Settings → Paystack test mode**. Only payments started by the admin and executives then use the test key; members always pay with the live key. Test records are marked TEST, and the admin clears them with **Remove test records**. If only a test key is set, everybody is in test mode.
+
 If a payment arrives for a month already paid, or for the wrong amount, it appears in the Security Centre with the Paystack reference.
+
+## Welfare requests and payouts
+
+- A request needs two different approvers (chosen by the admin; the Chairman and Secretary by default). The admin can decline but not approve.
+- Only an executive titled exactly **Treasurer** pays, and never a request they approved. Any other payout is recorded by the Treasurer or Financial Secretary and counts only after an approver accepts it. `firestore.rules` enforces all of this.
+- **Send to mobile money** is hidden until the secret `PAYOUT_KEY` is set: a long password that only the Treasurer knows. It uses Paystack Transfers, which must be enabled on the business and need money in the Paystack balance. The server rechecks the approvals, amount and number, and starts each transfer once.
 
 ## Staying inside Firebase's free (Spark) plan
 
@@ -47,7 +56,9 @@ Usage: Firebase console → Firestore Database → Usage.
 | Name | Use |
 | --- | --- |
 | `SERVER_EMAIL`, `SERVER_PASSWORD` | The server's own Firebase login. Its user ID is `isServer` in `firestore.rules`, which limits what it can do |
-| `PAYSTACK_SECRET_KEY` | Online payment |
+| `PAYSTACK_SECRET_KEY` | Online payment, live key |
+| `PAYSTACK_TEST_SECRET_KEY` | Online payment, test key (optional) |
+| `PAYOUT_KEY` | Turns on sending welfare payouts to mobile money (optional) |
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Photos of proof on welfare requests, stored privately. The photo field is hidden until all three are set |
 
 ## Two-step sign-in and lockdown

@@ -29,6 +29,16 @@ service cloud.firestore {
       function isStaff() { return isAdmin() || (active() && me().role == 'executive'); }
       function canRecord() { return isAdmin() || (active() && me().role == 'executive' && me().treasurer == true); }
 
+      function myTitle() { return get(/databases/$(database)/documents/erepaw/main/users/$(me().memberId)).data.get('title', '').lower().trim(); }
+      // Pays welfare requests. The Financial Secretary can record money coming in, but only the Treasurer pays out.
+      function isPayer() { return active() && me().role == 'executive' && myTitle() == 'treasurer'; }
+      // The executives the admin picked or, until then, the Chairman and Secretary. Never the Treasurer.
+      function onApproverList(id) {
+        return settings().get('approvers', null) is list ? id in settings().approvers
+          : get(/databases/$(database)/documents/erepaw/main/users/$(id)).data.get('title', '').lower().trim() in ['chairman', 'chairperson', 'secretary'];
+      }
+      function isApprover() { return active() && me().role == 'executive' && myTitle() != 'treasurer' && onApproverList(me().memberId); }
+
       // uid -> member and role. This is what every permission is based on.
       match /logins/{uid} {
         allow get: if isAdmin() || isServer() || (signedIn() && request.auth.uid == uid);
@@ -69,10 +79,34 @@ service cloud.firestore {
         allow update, delete: if isAdmin();
       }
 
+      // Money going out. It is only ever added by a second person approving it, or by paying an approved welfare request.
       match /expenses/{id} {
+        function waiting() { return get(/databases/$(database)/documents/erepaw/main/pending/$(id)).data; }
+        function approvesWaiting() {
+          return isApprover() && exists(/databases/$(database)/documents/erepaw/main/pending/$(id))
+            && !existsAfter(/databases/$(database)/documents/erepaw/main/pending/$(id))
+            && waiting().byId != me().memberId && request.resource.data.okBy == me().memberId
+            && request.resource.data.diff(waiting()).affectedKeys().hasOnly(['approvedBy', 'okBy']);
+        }
+        function paysRequest() {
+          let now = getAfter(/databases/$(database)/documents/erepaw/main/requests/$(request.resource.data.requestId)).data;
+          let was = get(/databases/$(database)/documents/erepaw/main/requests/$(request.resource.data.requestId)).data;
+          return isPayer() && was.status == 'approved' && now.status == 'paid' && now.expenseId == id && now.amount == request.resource.data.amount;
+        }
         allow read: if isStaff();
-        allow create: if isAdmin() || (canRecord() && request.resource.data.amount is number && request.resource.data.amount > 0);
+        allow create: if request.resource.data.amount is number && request.resource.data.amount > 0
+          && (isServer() ? id.matches('wfp-.*') : request.resource.data.get('requestId', '') != '' ? paysRequest() : approvesWaiting());
+        allow create: if isAdmin();
         allow update, delete: if isAdmin();
+      }
+
+      // Payouts waiting for that second person.
+      match /pending/{id} {
+        allow read: if isStaff();
+        allow create: if isAdmin() || (canRecord() && request.resource.data.id == id && request.resource.data.byId == me().memberId
+          && request.resource.data.amount is number && request.resource.data.amount > 0);
+        allow update: if isAdmin();
+        allow delete: if isAdmin() || (canRecord() && resource.data.byId == me().memberId) || isApprover();
       }
 
       match /announcements/{id} {
@@ -89,33 +123,48 @@ service cloud.firestore {
 
       // Welfare requests. Nobody decides on their own request, and history can only be added to.
       match /requests/{id} {
-        function isApprover() {
-          return isAdmin() || (active() && me().role == 'executive' && (
-            settings().get('approvers', null) is list ? me().memberId in settings().approvers
-            : get(/databases/$(database)/documents/erepaw/main/users/$(me().memberId)).data.get('title', '').lower().trim() in ['chairman', 'chairperson', 'secretary']));
-        }
         function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
         function notOwn() { return resource.data.userId != me().memberId; }
         function addsHistory() {
           return request.resource.data.hist.size() == resource.data.hist.size() + 1
             && request.resource.data.hist[0:resource.data.hist.size()] == resource.data.hist;
         }
+        // Two different approvers, one at a time. The second approval is what approves the request.
+        function signs() {
+          let old = resource.data.get('approvals', []);
+          let now = request.resource.data.approvals;
+          return isApprover() && notOwn() && resource.data.status == 'submitted' && changed().hasOnly(['status', 'hist', 'approvals'])
+            && ((now.size() == 1 && now[0].id == me().memberId && request.resource.data.status == 'submitted'
+                && (old.size() == 0 || (old.size() == 1 && !onApproverList(old[0].id))))
+              || (now.size() == 2 && now[0] in old && now[0].id != me().memberId && onApproverList(now[0].id)
+                && now[1].id == me().memberId && request.resource.data.status == 'approved'));
+        }
+        function mayPay() {
+          let ok = resource.data.get('approvals', []);
+          return isPayer() && !('payout' in resource.data) && (ok.size() < 1 || ok[0].id != me().memberId) && (ok.size() < 2 || ok[1].id != me().memberId)
+            && (notOwn() || ok.size() == 2) && existsAfter(/databases/$(database)/documents/erepaw/main/expenses/$(request.resource.data.expenseId));
+        }
         function goes(from, to) { return resource.data.status == from && request.resource.data.status in to; }
         allow read: if isStaff() || isServer() || (active() && resource.data.userId == me().memberId);
         allow create: if isAdmin() || (active() && request.resource.data.id == id
           && (isStaff() || request.resource.data.userId == me().memberId)
-          && request.resource.data.keys().hasOnly(['id', 'userId', 'type', 'amount', 'eventDate', 'note', 'proof', 'status', 't', 'hist'])
+          && request.resource.data.keys().hasOnly(['id', 'userId', 'type', 'amount', 'eventDate', 'note', 'proof', 'status', 't', 'hist', 'phone', 'net', 'momoName'])
+          && request.resource.data.phone.matches('0[0-9]{9}') && request.resource.data.net in ['mtn', 'vod', 'atl']
+          && request.resource.data.momoName is string && request.resource.data.momoName.size() <= 60
           && request.resource.data.status == 'submitted' && request.resource.data.hist.size() == 1
           && request.resource.data.type is string && request.resource.data.amount is number && request.resource.data.amount > 0
           && (settings().get('welfare', null) == null || settings().welfare.benefits[request.resource.data.type] == request.resource.data.amount)
           && request.resource.data.note is string && request.resource.data.note.size() <= 600
           && request.resource.data.proof.matches('(erepaw/[0-9a-f]{32})?'));
-        allow update: if isAdmin() || (addsHistory() && (
-          (changed().hasOnly(['status', 'hist']) && (
-            (goes('submitted', ['approved', 'declined']) && isApprover() && notOwn())
-            || (goes('submitted', ['cancelled']) && active() && !notOwn())))
-          || (changed().hasOnly(['status', 'hist', 'expenseId']) && goes('approved', ['paid']) && canRecord() && notOwn())
-          || (changed().hasOnly(['proof', 'hist']) && request.resource.data.proof == '' && isStaff() && !(resource.data.status in ['submitted', 'approved']))));
+        // Cheap checks come first: Firestore allows 1,000 rule steps per save.
+        allow update: if isServer() ? (resource.data.status == 'approved' && request.resource.data.status in ['approved', 'paid']
+            && changed().hasOnly(['status', 'hist', 'expenseId', 'payout', 'tries']))
+          : addsHistory() && 'approvals' in changed() ? signs()
+          : addsHistory() && goes('submitted', ['declined']) && changed().hasOnly(['status', 'hist']) ? (isApprover() && notOwn())
+          : addsHistory() && goes('submitted', ['cancelled']) && changed().hasOnly(['status', 'hist']) ? (active() && !notOwn())
+          : addsHistory() && goes('approved', ['paid']) && changed().hasOnly(['status', 'hist', 'expenseId']) ? mayPay()
+          : addsHistory() && request.resource.data.proof == '' && changed().hasOnly(['proof', 'hist']) && isStaff() && !(resource.data.status in ['submitted', 'approved']);
+        allow update: if isAdmin();
         allow delete: if isAdmin();
       }
 
@@ -142,7 +191,7 @@ service cloud.firestore {
       match /meta/contact  { allow read: if isAdmin() || active(); allow write: if canRecord(); }
       match /meta/private  { allow read: if canRecord(); allow write: if isAdmin(); }
       // Fund totals only, so members can see the balance without seeing other people's payments.
-      match /meta/fund     { allow read: if isAdmin() || isServer() || active(); allow write: if canRecord() || isServer(); }
+      match /meta/fund     { allow read: if isAdmin() || isServer() || active(); allow write: if canRecord() || isApprover() || isServer(); }
       match /meta/counter  {
         allow read: if canRecord() || isServer();
         allow write: if isAdmin();
