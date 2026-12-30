@@ -14,7 +14,7 @@ globalThis.fetch = (u, o) => /:beginTransaction/.test(String(u)) || (/firestore|
 const KEY = 'sk_live_fake', F = fakes(5190, KEY);
 const env = { SERVER_EMAIL: 'server@erepaw.invalid', SERVER_PASSWORD: 'Passw0rd!', FB_PROJECT: P, FB_KEY: 'demo', FIRESTORE_URL: `http://127.0.0.1:${FP}`, AUTH_URL: `http://127.0.0.1:${AP}/identitytoolkit.googleapis.com`,
   PAYSTACK_SECRET_KEY: KEY, PAYSTACK_URL: 'http://127.0.0.1:5190', CLOUDINARY_CLOUD_NAME: 'c', CLOUDINARY_API_KEY: 'k', CLOUDINARY_API_SECRET: 's', CLOUDINARY_URL_BASE: 'http://127.0.0.1:5190', CLOUDINARY_VIEW: 'http://127.0.0.1:5190/view/' };
-const call = async (u, path, body, o = {}) => { const r = await handle(new Request('https://erepaw.pages.dev/api/' + path, { method: body ? 'POST' : 'GET', body: body && (body instanceof Uint8Array ? body : JSON.stringify(body)), ...o, headers: { ...(u ? { Authorization: 'Bearer ' + await u.user.getIdToken() } : {}), ...o.headers } }), o.env || env); return { s: r.status, ...(r.headers.get('content-type') === 'image/jpeg' ? { image: true } : await r.json()) }; };
+const call = async (u, path, body, o = {}) => { const r = await (o.handle || handle)(new Request('https://erepaw.pages.dev/api/' + path, { method: body ? 'POST' : 'GET', body: body && (body instanceof Uint8Array ? body : JSON.stringify(body)), ...o, headers: { ...(u ? { Authorization: 'Bearer ' + await u.user.getIdToken() } : {}), ...o.headers } }), o.env || env); return { s: r.status, ...(r.headers.get('content-type') === 'image/jpeg' ? { image: true } : await r.json()) }; };
 const hook = ref => { const raw = JSON.stringify({ event: 'charge.success', data: { reference: ref } }); return [raw, createHmac('sha512', KEY).update(raw).digest('hex')]; };
 const webhook = async (raw, sig) => (await handle(new Request('https://erepaw.pages.dev/api/pay/webhook', { method: 'POST', body: raw, headers: { 'x-paystack-signature': sig } }), env)).status;
 const serverUser = () => who('server@erepaw.invalid');
@@ -72,16 +72,22 @@ test('different members paying at the same moment each get their own receipt', a
   assert.notEqual(rs[0].receipt, rs[2].receipt); assert.deepEqual([rs[1], rs[3]], [200, 200]);
   assert.equal((await getDoc(d(owner, 'meta/fund'))).data().col, f0 + 150); assert.equal((await getDoc(d(owner, 'meta/counter'))).data().next, n0 + 2);
 });
-test('both keys: staff can test while members pay for real', async () => {
+test('both keys: test mode for everyone, or for staff while members pay for real', async () => {
   const K = 'sk_test_fake', T = fakes(5187, K), two = { ...env, PAYSTACK_TEST_SECRET_KEY: K };
   // one address serves both keys here, so send each key to its own stand-in
-  const f0 = globalThis.fetch; globalThis.fetch = (u, q) => q?.headers?.Authorization === 'Bearer ' + K ? f0(String(u).replace(':5190', ':5187'), q) : f0(u, q); const o = { env: two };
+  const f0 = globalThis.fetch; globalThis.fetch = (u, q) => q?.headers?.Authorization === 'Bearer ' + K ? f0(String(u).replace(':5190', ':5187'), q) : f0(u, q); const o = { env: two, handle: (await import('../server/api.js?modes')).handle }; // own copy, so the attempt limit starts at zero
   try {
     const cf = await call(null, 'config', null, o); assert.deepEqual([cf.live, cf.testKey, cf.test], [true, true, false]);
     const l0 = await call(treas, 'pay', { memberId: 'st1', months: [M('03')] }, o); assert.ok(F.tx[l0.reference], 'live until switched on'); F.tx[l0.reference].status = 'failed';
-    await updateDoc(d(owner, 'meta/settings'), { payTest: true });
+    await updateDoc(d(owner, 'meta/settings'), { payTest: 'staff' });
     const t = await call(treas, 'pay', { memberId: 'st1', months: [M('03')] }, o), m = await call(a, 'pay', { memberId: 'sa1', months: [M('03')] }, o); assert.ok(T.tx[t.reference]); assert.ok(F.tx[m.reference], 'members stay live'); F.tx[m.reference].status = 'failed';
+    // an unfinished live payment must not block a test one, and the page and server must agree on the mode
+    const open = await call(a, 'pay', { memberId: 'sa1', months: [M('03')], test: false }, o); assert.ok(F.tx[open.reference]); F.tx[open.reference].status = 'ongoing';
+    await updateDoc(d(owner, 'meta/settings'), { payTest: true });
+    assert.match((await call(a, 'pay', { memberId: 'sa1', months: [M('03')], test: false }, o)).message, /Refresh/);
+    const mt = await call(a, 'pay', { memberId: 'sa1', months: [M('03')], test: true }, o); assert.ok(T.tx[mt.reference], 'members test too'); T.tx[mt.reference].status = 'failed'; F.tx[open.reference].status = 'failed';
     await updateDoc(d(owner, 'meta/settings'), { payTest: false });
+    assert.match((await call(a, 'pay', { memberId: 'sa1', months: [M('03')], test: true }, o)).message, /Refresh/);
     T.tx[t.reference].status = 'success'; const raw = JSON.stringify({ event: 'charge.success', data: { reference: t.reference } }), sig = createHmac('sha512', K).update(raw).digest('hex');
     assert.equal((await handle(new Request('https://erepaw.pages.dev/api/pay/webhook', { method: 'POST', body: raw, headers: { 'x-paystack-signature': sig } }), two)).status, 200);
     assert.equal((await paid('st1')).find(p => p.month === M('03')).test, true);
@@ -97,7 +103,7 @@ test('payouts to mobile money: approved requests only, once, and never without t
   const get = id => getDoc(d(owner, 'requests/' + id)).then(x => x.data()), fund = () => getDoc(d(owner, 'meta/fund')).then(x => x.data());
   await setDoc(d(owner, 'users/st1'), { id: 'st1', name: 'Yaw', title: 'Treasurer', role: 'executive', contributes: true, active: true, joined: M('01') }); await setDoc(d(owner, 'meta/fund'), { col: 1000, sp: 0 });
   await req('w1'); assert.equal((await call(treas, 'payout', { requestId: 'w1', net: 'mtn', phone: '0241234567' })).s, 503, 'off without PAYOUT_KEY');
-  assert.equal((await send(a, 'w1')).s, 403); assert.equal((await send(owner, 'w1')).s, 403); assert.equal((await send(treas, 'w1', {}, 'guess')).s, 403); assert.equal(Object.keys(F.tr).length, 0);
+  assert.match((await send(treas, 'w1', { test: true })).message, /Refresh/, 'never real money behind a test notice'); assert.equal((await send(a, 'w1')).s, 403); assert.equal((await send(owner, 'w1')).s, 403); assert.equal((await send(treas, 'w1', {}, 'guess')).s, 403); assert.equal(Object.keys(F.tr).length, 0);
   const all = await Promise.all([send(treas, 'w1'), send(treas, 'w1')]); assert.equal(all.filter(x => x.status === 'success').length, 1, 'two clicks, one transfer'); assert.equal(Object.keys(F.tr).length, 1);
   let r = await get('w1'); assert.equal(r.status, 'paid'); assert.equal((await getDoc(d(owner, 'expenses/' + r.expenseId))).data().amount, 60); assert.equal((await fund()).sp, 60); assert.equal(Object.values(F.tr)[0].amount, 6000);
   const more = { env: { ...o().env }, headers: o().headers }; const { handle: fresh } = await import('../server/api.js?fresh'); const go = async (id, b = {}) => { const x = await fresh(new Request('https://erepaw.pages.dev/api/payout', { method: 'POST', body: JSON.stringify({ requestId: id, net: 'mtn', phone: '0241234567', ...b }), headers: { Authorization: 'Bearer ' + await treas.user.getIdToken(), ...more.headers } }), more.env); return { s: x.status, ...await x.json() }; };

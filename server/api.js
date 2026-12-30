@@ -97,8 +97,8 @@ const monthIdx = k => { const [y, m] = k.split('-').map(Number); return y * 12 +
 const today = () => new Date().toISOString().slice(0, 10); // Ghana is on UTC all year
 // Two keys can be set at once: PAYSTACK_SECRET_KEY and PAYSTACK_TEST_SECRET_KEY. Each is recognised by its own start, so they cannot be mixed up.
 const keys = env => { const all = [env.PAYSTACK_SECRET_KEY, env.PAYSTACK_TEST_SECRET_KEY].map(k => (k || '').trim()).filter(Boolean); return { live: all.find(k => !k.startsWith('sk_test')) || '', test: all.find(k => k.startsWith('sk_test')) || '' }; };
-// Staff use the test key while the admin has test mode on. Members always use the live key when there is one.
-const modeFor = (env, me) => { const k = keys(env); return k.test && (!k.live || (me.staff && me.settings?.payTest === true)) ? 'test' : 'live'; };
+// settings.payTest: true = everybody uses the test key, 'staff' = only the admin and executives do, anything else = live.
+const modeFor = (env, me) => { const k = keys(env); return k.test && (!k.live || me.settings?.payTest === true || (me.staff && me.settings?.payTest === 'staff')) ? 'test' : 'live'; };
 async function paystack(env, mode, path, body) {
   const key = keys(env)[mode]; if (!key) throw new Fail(502, 'Transaction reference not found: that Paystack key is no longer set');
   const r = await fetch((env.PAYSTACK_URL || 'https://api.paystack.co') + path, { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -194,18 +194,21 @@ async function pay(req, env, fs, path) {
   const id = String(b.memberId || '');
   if (id !== me.id && !me.recorder) throw new Fail(403, 'You can only pay your own dues');
   if (!/^[\w-]{1,60}$/.test(id) || !limit('pay:' + me.uid, me.recorder ? 60 : 8, 600000)) throw new Fail(429, 'Too many attempts. Wait a few minutes and try again');
+  const mode = modeFor(env, me);
+  // The page says which kind of payment it showed, so nobody is charged for real behind a TEST notice, or the other way round.
+  if (typeof b.test === 'boolean' && b.test !== (mode === 'test')) throw new Fail(409, 'Paystack test mode was just changed. Refresh the page and try again');
   const [u, waiting, paid] = await Promise.all([fs.get('users/' + id), fs.query('payOrders', { status: 'pending', memberId: id }), fs.query('payments', { userId: id })]);
   if (!u || !u.contributes || u.active === false) throw new Fail(400, 'This account does not pay dues');
   for (const o of waiting) { // never charge twice while an earlier prompt is still open
     const s = await check(env, fs, o);
     if (s.status === 'paid') return json(view(s));
-    if (s.status === 'pending' && s.live !== 'abandoned' && Date.now() - new Date(o.t) < 300000) throw new Fail(409, 'A payment is still waiting for approval. Approve it on the phone, or try again in 5 minutes');
+    if (s.status === 'pending' && (o.mode || 'live') === mode && s.live !== 'abandoned' && Date.now() - new Date(o.t) < 300000) throw new Fail(409, 'A payment is still waiting for approval. Approve it on the phone, or try again in 5 minutes');
   }
   const now = monthIdx(today().slice(0, 7)), from = Math.max(monthIdx(me.settings.startMonth), monthIdx(u.joined)), done = new Set(paid.filter(p => !p.void).map(p => p.month));
   const months = [...new Set((Array.isArray(b.months) ? b.months : []).map(String))].sort();
   if (!months.length || months.length > 60 || months.some(m => !/^\d{4}-(0[1-9]|1[0-2])$/.test(m) || monthIdx(m) < from || monthIdx(m) > now + 12)) throw new Fail(400, 'Choose the months to pay for');
   if (months.some(m => done.has(m))) throw new Fail(409, 'One of these months is already paid. Close this and open it again');
-  const each = Number(me.settings.amount), dues = Math.round(each * 100) * months.length, mode = modeFor(env, me), pesewas = dues + FEE * 100 * months.length, ref = 'erepaw-' + rand(12);
+  const each = Number(me.settings.amount), dues = Math.round(each * 100) * months.length, pesewas = dues + FEE * 100 * months.length, ref = 'erepaw-' + rand(12);
   if (!(dues > 0)) throw new Fail(400, 'The monthly amount is not set');
   const order = { ref, memberId: id, name: u.name, months, each, fee: FEE, amount: dues / 100, pesewas, by: me.id, uid: me.uid, mode, status: 'pending', t: new Date().toISOString() };
   await fs.commit([['payOrders/' + ref, order]]);
@@ -262,6 +265,7 @@ async function payout(req, env, fs, path) {
   if (!same(await sha1(req.headers.get('X-Payout-Key') || ''), await sha1(env.PAYOUT_KEY.trim()))) throw new Fail(403, 'The payout key is wrong');
   const b = await req.json().catch(() => ({})), id = String(b.requestId || ''), net = String(b.net || ''), phone = String(b.phone || ''), mode = modeFor(env, me), ref = 'wf-' + rand(12);
   if (!/^[\w-]{1,60}$/.test(id) || !Object.hasOwn(BANK, net) || !/^0\d{9}$/.test(phone)) throw new Fail(400, 'Check the number and network');
+  if (typeof b.test === 'boolean' && b.test !== (mode === 'test')) throw new Fail(409, 'Paystack test mode was just changed. Refresh the page and try again');
   // Saved before any money moves, so a lost connection can never cause a second transfer.
   const r = await fs.transact(async t => {
     const [r, fund] = await fs.getMany(['requests/' + id, 'meta/fund'], t), ok = r?.approvals || [];

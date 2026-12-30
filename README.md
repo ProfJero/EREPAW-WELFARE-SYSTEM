@@ -31,7 +31,7 @@ Members see **Pay my dues** once `PAYSTACK_SECRET_KEY` is set. `server/api.js` w
    - `PAYSTACK_TEST_SECRET_KEY`: the test key (`sk_test_…`). Optional, and can stay there for good.
 2. Paystack → Settings → API Keys & Webhooks: set `https://erepaw.pages.dev/api/pay/webhook` as both the live and the test webhook URL.
 
-**Testing:** with both keys set, the admin turns on **Settings → Paystack test mode**. Only payments started by the admin and executives then use the test key; members always pay with the live key. Test records are marked TEST, and the admin clears them with **Remove test records**. If only a test key is set, everybody is in test mode.
+**Testing:** with both keys set, the admin turns on **Settings → Paystack test mode**. **Everyone** puts all payments on the test key, members included, so use it before launch or when nobody is paying for real. **Staff only** covers just the admin and executives while members keep paying with the live key. Test records are marked TEST, and the admin clears them with **Remove test records**. If only a test key is set, everybody is in test mode.
 
 If a payment arrives for a month already paid, or for the wrong amount, it appears in the Security Centre with the Paystack reference.
 
