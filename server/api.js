@@ -105,7 +105,7 @@ async function paystack(env, mode, path, body) {
   const raw = await r.text(); let j = {}; try { j = JSON.parse(raw) || {}; } catch {}
   if (!r.ok || j.status === false) {
     const e = new Fail(502, j.data?.message || j.message || 'Paystack did not accept the request');
-    e.detail = [`Paystack answer ${r.status}`, j.code || j.type, j.meta?.nextStep, !j.message && !/^\s*</.test(raw) && raw.slice(0, 120)].filter(Boolean).join(', '); console.error(path.split('?')[0].replace(/\/\d+$/, ''), e.message, e.detail); throw e;
+    e.detail = [`Paystack answer ${r.status}`, j.code || j.type, j.meta?.nextStep, !j.message && !/^\s*</.test(raw) && raw.slice(0, 120)].filter(Boolean).join(', '); console.error(path.split('?')[0].replace(/\/\d+$/, ''), e.message, e.detail); e.refused = r.status === 403; throw e;
   }
   return j.data;
 }
@@ -273,16 +273,21 @@ async function payout(req, env, fs, path) {
   if (me.login.role !== 'executive' || user?.active === false || (user?.title || '').trim().toLowerCase() !== 'treasurer') throw new Fail(403, 'Only the Treasurer can pay a welfare request');
   if (path === 'payout/status') {
     const r = await fs.get('requests/' + (new URL(req.url).searchParams.get('request') || '').replace(/[^\w-]/g, '_')); if (!r?.payout) throw new Fail(404, 'No transfer has been started for this request');
-    return json({ status: r.status === 'paid' ? 'success' : await checkPayout(env, fs, r.payout) });
+    return json({ status: r.status === 'paid' ? 'success' : await checkPayout(env, fs, r.payout), test: r.payout.mode === 'test' });
   }
   if (path === 'payout/code' && req.method === 'POST') { // the code Paystack asked for, typed here instead of in its dashboard
     const b = await req.json().catch(() => ({})), r = await fs.get('requests/' + String(b.requestId || '').replace(/[^\w-]/g, '_')), p = r?.payout, code = String(b.code || '').trim();
     if (!p || r.status !== 'approved') throw new Fail(409, 'No transfer is waiting for a code');
-    if (!b.resend && !/^\d{4,10}$/.test(code)) throw new Fail(400, 'Enter the code Paystack sent');
+    if (b.skip && p.mode !== 'test') throw new Fail(403, 'Only a test payout can be finished without the code');
+    if (!b.resend && !b.skip && !/^\d{4,10}$/.test(code)) throw new Fail(400, 'Enter the code Paystack sent');
     if (!limit('code:' + me.uid, 10, 900000)) throw new Fail(429, 'Too many tries. Wait 15 minutes');
     const tx = await paystack(env, p.mode, '/transfer/verify/' + p.ref); if (tx.status !== 'otp') return json({ status: await closePayout(fs, p.ref, tx) || tx.status });
+    // Paystack sends no real code in test mode, and no money is involved, so the rest of the journey can still be tried.
+    if (b.skip) return json({ status: await closePayout(fs, p.ref, { status: 'success', amount: tx.amount }) });
+    try {
     if (b.resend) { await paystack(env, p.mode, '/transfer/resend_otp', { transfer_code: tx.transfer_code, reason: 'resend_otp' }); return json({ status: 'otp' }); }
     await paystack(env, p.mode, '/transfer/finalize_transfer', { transfer_code: tx.transfer_code, otp: code });
+    } catch (e) { throw e.refused ? new Fail(502, 'Paystack has not allowed codes to be handled outside its own dashboard for this business (403). The business owner can confirm the transfer in Paystack, or ask Paystack support to turn transfer codes off') : e; }
     return json({ status: await checkPayout(env, fs, p) });
   }
   if (path !== 'payout' || req.method !== 'POST') throw new Fail(404, 'Not found');
@@ -311,7 +316,7 @@ async function payout(req, env, fs, path) {
   catch (e) { await closePayout(fs, ref, { status: 'failed' }); throw e; } // nothing was sent
   try {
     const tx = await paystack(env, mode, '/transfer', { source: 'balance', amount: Math.round(r.amount * 100), currency: 'GHS', recipient: to.recipient_code, reference: ref, reason: `Welfare support: ${r.type}`.slice(0, 100) });
-    return json({ status: await closePayout(fs, ref, tx) || tx.status });
+    return json({ status: await closePayout(fs, ref, tx) || tx.status, test: mode === 'test' });
   } catch (e) { // refused, or the answer was lost: ask Paystack which it was before allowing another try
     console.error('transfer', ref, e.message);
     const gone = e instanceof Fail && await paystack(env, mode, '/transfer/verify/' + ref).then(() => false, x => /not found/i.test(x.message));

@@ -15,6 +15,7 @@ export function fakes(port, key) {
     if (u.pathname === '/bank/resolve') return u.searchParams.get('account_number') === '0241234567' ? out({ status: true, data: { account_name: 'KOFI ASANTE' } }) : out({ status: false, message: 'Could not resolve account name' }, 422);
     if (u.pathname === '/transferrecipient') return b.account_number === '0240000000' ? out({ status: false, message: 'Invalid number' }, 400) : out({ status: true, data: { recipient_code: 'RCP_' + b.bank_code + b.account_number } });
     if (u.pathname === '/transfer/disable_otp' && raw.length) { r.writeHead(400); return r.end(); } // strict: this one takes no body
+    if (fakes.noCodes && /^\/transfer\/(resend_otp|finalize_transfer)$/.test(u.pathname)) { r.writeHead(403); return r.end(); }
     if (u.pathname === '/transfer/resend_otp') return out({ status: true, message: 'OTP has been resent' });
     if (u.pathname === '/transfer/finalize_transfer') { const t = Object.values(tr).find(t => t.transfer_code === b.transfer_code); if (!t || b.otp !== '928783') return out({ status: false, message: 'Invalid OTP' }, 400); t.status = 'success'; return out({ status: true, data: t }); }
     if (u.pathname === '/transfer/disable_otp') return out({ status: true, message: 'OTP has been sent' });

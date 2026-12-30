@@ -123,6 +123,8 @@ test('a payout that needs the Paystack code is finished with the code, by the Tr
   assert.equal((await call(treas, 'payout/code', { requestId: 'c1', code: '928783' }, o)).s, 409); fakes.transfer = 'otp';
   assert.equal((await call(treas, 'payout', { requestId: 'c1', net: 'mtn', phone: '0241234567' }, o)).status, 'otp'); fakes.transfer = '';
   assert.equal((await call(a, 'payout/code', { requestId: 'c1', code: '928783' }, o)).s, 403); assert.equal((await call(treas, 'payout/code', { requestId: 'c1', resend: true }, o)).status, 'otp');
+  fakes.noCodes = true; for (const b of [{ resend: true }, { code: '928783' }]) assert.match((await call(treas, 'payout/code', { requestId: 'c1', ...b }, o)).message, /own dashboard/); fakes.noCodes = false;
+  assert.equal((await call(treas, 'payout/code', { requestId: 'c1', skip: true }, o)).s, 403, 'real payouts can never skip the code');
   assert.match((await call(treas, 'payout/code', { requestId: 'c1', code: '111111' }, o)).message, /Invalid OTP/); assert.equal((await getDoc(d(owner, 'requests/c1'))).data().status, 'approved');
   assert.equal((await call(treas, 'payout/code', { requestId: 'c1', code: '928783' }, o)).status, 'success'); assert.equal((await getDoc(d(owner, 'requests/c1'))).data().status, 'paid'); assert.equal((await getDoc(d(owner, 'meta/fund'))).data().sp, s0 + 15);
   assert.equal((await call(treas, 'payout/code', { requestId: 'c1', code: '928783' }, o)).s, 409);

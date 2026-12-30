@@ -4526,8 +4526,8 @@ let sending=false;
 const mayPay=r=>!!r&&r.status==='approved'&&canPay(r);
 const OUT={success:'Payout sent and recorded',failed:'Transfer failed. Nothing was recorded',otp:'Paystack is asking for a code'};
 /* Paystack wants a code for this transfer: it is typed here, so nobody has to open Paystack */
-const askCode=id=>form('wfCode','Enter the Paystack code','<p>Paystack has sent a code to the business owner’s phone or email. Ask them for it and enter it here to send this payout.</p><label>Code from Paystack<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="10" required></label><button type="button" class="btn sm" data-act="wfResend" data-id="'+esc(id)+'">Send the code again</button>','Send payout',id);
-const said=(j,id,wait)=>{if(j.status==='otp')return askCode(id);toast(OUT[j.status]||wait,j.status==='failed'?'err':'ok')};
+const askCode=(id,test)=>form('wfCode','Enter the Paystack code',(test?'<p>This is a test payout. Paystack usually sends no code in test mode, so you can finish it without one. No money moves.</p><button type="button" class="btn" data-act="wfSkip" data-id="'+esc(id)+'">Finish test without a code</button><p class="muted">If a code did arrive, enter it here.</p>':'<p>Paystack should send a code to the business owner’s phone or email. Ask them for it and enter it here to send this payout.</p>')+'<label>Code from Paystack<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="10" required></label><button type="button" class="btn sm" data-act="wfResend" data-id="'+esc(id)+'">Send the code again</button>','Send payout',id);
+const said=(j,id,wait)=>{if(j.status==='otp')return askCode(id,j.test);toast(OUT[j.status]||wait,j.status==='failed'?'err':'ok')};
 const keyBox='<label>Payout key<input type="password" name="key" autocomplete="off" required></label>';
 const out=(path,key,b)=>srv(path,{method:'POST',headers:{'Content-Type':'application/json','X-Payout-Key':key},body:JSON.stringify(b)});
 /* Paystack's own transfer code: turning it off takes one last code, sent to the business owner */
@@ -4545,6 +4545,7 @@ Object.assign(actions,{
   form('wfSend','Send '+money(r.amount),`${testing()?'<p class="alert" data-test>Test mode: no money is sent.</p>':''}<b>To ${esc(u.name)}</b>${r.momoName?`<p class="sm">Name given for ${esc(r.phone)}: <b>${esc(r.momoName)}</b></p>`:''}<div class="pamt"><span>Amount</span><b>${money(r.amount)}</b></div>${tiles('net',selfPay(r)?NETS3.filter(n=>n[0]===(r.net||'mtn')):NETS3,r.net||'mtn')}<label>Mobile money number<input name="phone" type="tel" inputmode="numeric" value="${esc(r.phone||u.phone||'')}" placeholder="0241234567" ${selfPay(r)?'readonly':''} required></label>${selfPay(r)?'<p class="muted sm">This is your own request, so the money can only go to the number that was approved.</p>':''}${keyBox}<label class="wq-pick"><input type="checkbox" required><span>I have checked the name and number</span></label>`,'Send money',r.id);sheet();momo()},
  wfCheck(d){const r=find(d.id);if(!mayPay(r)||!r.payout)return denied();
   return srv('payout/status?request='+encodeURIComponent(r.id)).then(j=>said(j,r.id,'Still processing. Check again shortly'),e=>toast(e.message,'err'))},
+ wfSkip(d){return post('payout/code',{requestId:d.id,skip:true}).then(j=>{closeModal();said(j,d.id,'Test finished')},e=>toast(e.message,'err'))},
  wfResend(d){return post('payout/code',{requestId:d.id,resend:true}).then(()=>toast('Paystack is sending the code again','ok'),e=>toast(e.message,'err'))}
 });
 Object.assign(forms,{
