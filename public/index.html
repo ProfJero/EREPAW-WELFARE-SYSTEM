@@ -4524,7 +4524,10 @@ const MM={mtn:'MTN Mobile Money',vod:'Telecel Cash',atl:'AT Money'};
 const held=()=>all().reduce((a,r)=>a+(r.status==='approved'&&r.payout?r.amount:0),0);
 let sending=false;
 const mayPay=r=>!!r&&r.status==='approved'&&canPay(r);
-const OUT={success:'Payout sent and recorded',failed:'Transfer failed. Nothing was recorded',otp:'Paystack is asking for a code. Confirm it in your Paystack dashboard, then check again'};
+const OUT={success:'Payout sent and recorded',failed:'Transfer failed. Nothing was recorded',otp:'Paystack is asking for a code'};
+/* Paystack wants a code for this transfer: it is typed here, so nobody has to open Paystack */
+const askCode=id=>form('wfCode','Enter the Paystack code','<p>Paystack has sent a code to the business owner’s phone or email. Ask them for it and enter it here to send this payout.</p><label>Code from Paystack<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="10" required></label><button type="button" class="btn sm" data-act="wfResend" data-id="'+esc(id)+'">Send the code again</button>','Send payout',id);
+const said=(j,id,wait)=>{if(j.status==='otp')return askCode(id);toast(OUT[j.status]||wait,j.status==='failed'?'err':'ok')};
 const keyBox='<label>Payout key<input type="password" name="key" autocomplete="off" required></label>';
 const out=(path,key,b)=>srv(path,{method:'POST',headers:{'Content-Type':'application/json','X-Payout-Key':key},body:JSON.stringify(b)});
 /* Paystack's own transfer code: turning it off takes one last code, sent to the business owner */
@@ -4541,14 +4544,16 @@ Object.assign(actions,{
  wfSend(d){const r=find(d.id);if(!mayPay(r)||r.payout||!CFG.payouts)return denied();const u=uById(r.userId);if(!u)return;
   form('wfSend','Send '+money(r.amount),`${testing()?'<p class="alert" data-test>Test mode: no money is sent.</p>':''}<b>To ${esc(u.name)}</b>${r.momoName?`<p class="sm">Name given for ${esc(r.phone)}: <b>${esc(r.momoName)}</b></p>`:''}<div class="pamt"><span>Amount</span><b>${money(r.amount)}</b></div>${tiles('net',selfPay(r)?NETS3.filter(n=>n[0]===(r.net||'mtn')):NETS3,r.net||'mtn')}<label>Mobile money number<input name="phone" type="tel" inputmode="numeric" value="${esc(r.phone||u.phone||'')}" placeholder="0241234567" ${selfPay(r)?'readonly':''} required></label>${selfPay(r)?'<p class="muted sm">This is your own request, so the money can only go to the number that was approved.</p>':''}${keyBox}<label class="wq-pick"><input type="checkbox" required><span>I have checked the name and number</span></label>`,'Send money',r.id);sheet();momo()},
  wfCheck(d){const r=find(d.id);if(!mayPay(r)||!r.payout)return denied();
-  return srv('payout/status?request='+encodeURIComponent(r.id)).then(j=>toast(OUT[j.status]||'Still processing. Check again shortly',j.status==='failed'?'err':'ok'),e=>toast(e.message,'err'))}
+  return srv('payout/status?request='+encodeURIComponent(r.id)).then(j=>said(j,r.id,'Still processing. Check again shortly'),e=>toast(e.message,'err'))},
+ wfResend(d){return post('payout/code',{requestId:d.id,resend:true}).then(()=>toast('Paystack is sending the code again','ok'),e=>toast(e.message,'err'))}
 });
 Object.assign(forms,{
+ async wfCode(f){try{const j=await post('payout/code',{requestId:f.dataset.id,code:String(new FormData(f).get('code')).replace(/\s/g,'')});if(j.status==='otp')return toast('Paystack still needs the code. Check it and try again','err');closeModal();said(j,f.dataset.id,'Code accepted. Tap Check transfer status in a moment')}catch(e){toast(e.message,'err')}},
  async wfSend(f){const r=find(f.dataset.id);if(sending||!mayPay(r)||r.payout)return;
   const fd=new FormData(f),phone=String(fd.get('phone')).replace(/\s/g,'');
   if(!/^0\d{9}$/.test(phone))return toast('Enter a 10-digit number starting with 0','err');
   if(fundStats().bal-held()<r.amount)return toast('The fund balance is too low for this payment','err');
-  sending=true;try{const j=await out('payout',String(fd.get('key')||''),{requestId:r.id,net:fd.get('net'),phone,test:!!f.querySelector('[data-test]')});closeModal();toast(OUT[j.status]||'Transfer started. Tap Check transfer status in a moment',j.status==='failed'?'err':'ok')}
+  sending=true;try{const j=await out('payout',String(fd.get('key')||''),{requestId:r.id,net:fd.get('net'),phone,test:!!f.querySelector('[data-test]')});closeModal();said(j,r.id,'Transfer started. Tap Check transfer status in a moment')}
   catch(e){toast(e.message,'err')}finally{sending=false}}
 });
 const catRow=(k,v,l)=>`<div class="wq-cat" style="flex-wrap:wrap"><input name="bn" aria-label="Category name" placeholder="Category name" maxlength="40" value="${esc(k)}" required><input name="bv" aria-label="Amount in GH₵" placeholder="GH₵" type="number" min="0.01" step="0.01" value="${esc(String(v))}" required><button type="button" class="btn" data-act="wfDelCat" aria-label="Remove category">✕</button><div style="display:flex;gap:8px;flex-basis:100%;margin-bottom:10px"><input name="bl" type="number" min="1" step="1" aria-label="Times a member can request this" placeholder="Times a member can request this (blank = no limit)" value="${l?l.n:''}" style="flex:1;min-width:0"></div></div>`;

@@ -40,7 +40,7 @@ If a payment arrives for a month already paid, or for the wrong amount, it appea
 - A request needs two different approvers (chosen by the admin; the Chairman and Secretary by default). The admin can decline but not approve.
 - Only an executive titled exactly **Treasurer** pays, and never a request they approved. Any other payout is recorded by the Treasurer or Financial Secretary and counts only after an approver accepts it. `firestore.rules` enforces all of this.
 - **Send to mobile money** is hidden until the secret `PAYOUT_KEY` is set: a long password that only the Treasurer knows. It uses Paystack Transfers, which must be enabled on the business and need money in the Paystack balance. The server rechecks the approvals, amount and number, and starts each transfer once.
-- If Paystack asks for a code (OTP) on every transfer, the admin turns that off in **Settings → Paystack code (OTP) for each transfer**, once for test and once for live. Paystack sends the business owner one last code to confirm it.
+- If Paystack asks for a code (OTP) on every transfer, the admin turns that off in **Settings → Paystack code (OTP) for each transfer**, once for test and once for live. Paystack sends the business owner one last code to confirm it. While it is on, the Treasurer types each transfer's code on the site.
 
 ## Staying inside Firebase's free (Spark) plan
 

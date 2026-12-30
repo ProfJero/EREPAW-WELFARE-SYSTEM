@@ -117,6 +117,16 @@ test('only the admin can turn off the Paystack transfer code, with the code Pays
   assert.equal((await go(owner, { step: 'ask', mode: 'test' })).s, 400, 'no test key here'); assert.equal((await go(owner, { step: 'ask' })).ok, true); assert.match((await go(owner, { step: 'off', code: '111111' })).message, /Invalid OTP/);
   assert.equal((await go(owner, { step: 'off', code: '' })).s, 400); assert.equal((await go(owner, { step: 'off', code: '928783' })).ok, true); assert.equal(fakes.otpOff, KEY); assert.equal((await go(owner, { step: 'on' })).ok, true); assert.equal(fakes.otpOff, '');
 });
+test('a payout that needs the Paystack code is finished with the code, by the Treasurer only', async () => {
+  const { handle } = await import('../server/api.js?code'), o = { env: { ...env, PAYOUT_KEY: 'k' }, handle, headers: { 'X-Payout-Key': 'k' } }, s0 = (await getDoc(d(owner, 'meta/fund'))).data().sp;
+  await setDoc(d(owner, 'requests/c1'), { id: 'c1', userId: 'sa1', type: 'Medical', amount: 15, phone: '0241234567', net: 'mtn', status: 'approved', t: 'x', hist: [{ t: 'x', by: 'k', text: 'S' }], approvals: [{ id: 'x1', name: 'A' }, { id: 'x2', name: 'B' }] });
+  assert.equal((await call(treas, 'payout/code', { requestId: 'c1', code: '928783' }, o)).s, 409); fakes.transfer = 'otp';
+  assert.equal((await call(treas, 'payout', { requestId: 'c1', net: 'mtn', phone: '0241234567' }, o)).status, 'otp'); fakes.transfer = '';
+  assert.equal((await call(a, 'payout/code', { requestId: 'c1', code: '928783' }, o)).s, 403); assert.equal((await call(treas, 'payout/code', { requestId: 'c1', resend: true }, o)).status, 'otp');
+  assert.match((await call(treas, 'payout/code', { requestId: 'c1', code: '111111' }, o)).message, /Invalid OTP/); assert.equal((await getDoc(d(owner, 'requests/c1'))).data().status, 'approved');
+  assert.equal((await call(treas, 'payout/code', { requestId: 'c1', code: '928783' }, o)).status, 'success'); assert.equal((await getDoc(d(owner, 'requests/c1'))).data().status, 'paid'); assert.equal((await getDoc(d(owner, 'meta/fund'))).data().sp, s0 + 15);
+  assert.equal((await call(treas, 'payout/code', { requestId: 'c1', code: '928783' }, o)).s, 409);
+});
 test('payouts that fail, wait or lose their answer', async () => {
   const { handle: fresh } = await import('../server/api.js?again'), e = { ...env, PAYOUT_KEY: 'k' }, hit = async (path, b) => { const x = await fresh(new Request('https://erepaw.pages.dev/api/' + path, { method: b ? 'POST' : 'GET', body: b && JSON.stringify({ net: 'mtn', phone: '0241234567', ...b }), headers: { Authorization: 'Bearer ' + await treas.user.getIdToken(), 'X-Payout-Key': 'k' } }), e); return { s: x.status, ...await x.json() }; };
   const get = id => getDoc(d(owner, 'requests/' + id)).then(x => x.data()), sp = () => getDoc(d(owner, 'meta/fund')).then(x => x.data().sp), s0 = await sp();

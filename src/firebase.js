@@ -178,15 +178,21 @@ window.FB = {
   // Receipt number and payments are saved together, so two people recording at once
   // can neither share a receipt number nor record the same month twice.
   pay(rows, start) {
-    return track(runTransaction(db, async t => {
+    const tried = new Set();
+    const once = () => runTransaction(db, async t => {
       const c = await t.get(ref('meta/counter'));
       const found = await Promise.all(rows.map(r => t.get(ref('payments/' + r.id))));
+      // an earlier try was saved, but its answer got lost on the way back
+      if (found.every(s => s.exists() && tried.has(s.data().receipt) && s.data().by === rows[0].by)) return found.map(s => s.data());
       if (found.some(s => s.exists())) throw new Error('One of these months has just been recorded by someone else. Please check and try again.');
       const next = (c.exists() ? c.data().next : start) + 1, receipt = 'ERP-' + next;
-      const out = rows.map(r => ({ ...r, receipt }));
+      const out = rows.map(r => ({ ...r, receipt })); tried.add(receipt);
       out.forEach(r => t.set(ref('payments/' + r.id), r));
       t.set(ref('meta/counter'), { next });
       return out;
-    }));
+    });
+    // When somebody else takes the number first, Firestore may answer "not allowed" instead of "try again". Nothing was saved, so it is safe to repeat.
+    const go = left => once().catch(e => { if (!['permission-denied', 'aborted', 'failed-precondition', 'already-exists'].includes(e.code) || !left) throw e; return new Promise(r => setTimeout(r, 100 + Math.random() * 300)).then(() => go(left - 1)); });
+    return track(go(6));
   }
 };

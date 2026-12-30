@@ -101,9 +101,12 @@ const keys = env => { const all = [env.PAYSTACK_SECRET_KEY, env.PAYSTACK_TEST_SE
 const modeFor = (env, me) => { const k = keys(env); return k.test && (!k.live || me.settings?.payTest === true || (me.staff && me.settings?.payTest === 'staff')) ? 'test' : 'live'; };
 async function paystack(env, mode, path, body) {
   const key = keys(env)[mode]; if (!key) throw new Fail(502, 'Transaction reference not found: that Paystack key is no longer set');
-  const r = await fetch((env.PAYSTACK_URL || 'https://api.paystack.co') + path, { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok || j.status === false) throw new Fail(502, j.data?.message || j.message || 'Paystack did not accept the request');
+  const r = await fetch((env.PAYSTACK_URL || 'https://api.paystack.co') + path, { method: body !== undefined ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) }); // null: a POST with nothing in it
+  const raw = await r.text(); let j = {}; try { j = JSON.parse(raw) || {}; } catch {}
+  if (!r.ok || j.status === false) {
+    const e = new Fail(502, j.data?.message || j.message || 'Paystack did not accept the request');
+    e.detail = [`Paystack answer ${r.status}`, j.code || j.type, j.meta?.nextStep, !j.message && !/^\s*</.test(raw) && raw.slice(0, 120)].filter(Boolean).join(', '); console.error(path.split('?')[0].replace(/\/\d+$/, ''), e.message, e.detail); throw e;
+  }
   return j.data;
 }
 const FEE = 1; // GHS added to each month at Paystack. It is not part of the dues, so the records and the fund never include it.
@@ -260,7 +263,8 @@ async function transferCode(req, env, fs) {
   if (!keys(env)[mode]) throw new Fail(400, `The ${mode} Paystack key is not set`);
   if (b.step === 'off' && !/^\d{4,10}$/.test(code)) throw new Fail(400, 'Enter the code Paystack sent');
   if (!limit('otp:' + me.uid, 12, 900000)) throw new Fail(429, 'Too many tries. Wait 15 minutes');
-  await paystack(env, mode, { ask: '/transfer/disable_otp', off: '/transfer/disable_otp_finalize', on: '/transfer/enable_otp' }[b.step], b.step === 'off' ? { otp: code } : {});
+  try { await paystack(env, mode, { ask: '/transfer/disable_otp', off: '/transfer/disable_otp_finalize', on: '/transfer/enable_otp' }[b.step], b.step === 'off' ? { otp: code } : null); }
+  catch (e) { throw e.detail ? new Fail(502, `${e.message} (${e.detail})`) : e; }
   if (b.step !== 'ask') { const id = 'otp-' + rand(8); await fs.commit([['sec/' + id, { id, t: new Date().toISOString(), type: 'Payment', sev: b.step === 'off' ? 'high' : 'low', uid: 'server', text: `Admin turned Paystack's transfer code ${b.step} (${mode} mode)` }]]); }
   return json({ ok: true });
 }
@@ -270,6 +274,16 @@ async function payout(req, env, fs, path) {
   if (path === 'payout/status') {
     const r = await fs.get('requests/' + (new URL(req.url).searchParams.get('request') || '').replace(/[^\w-]/g, '_')); if (!r?.payout) throw new Fail(404, 'No transfer has been started for this request');
     return json({ status: r.status === 'paid' ? 'success' : await checkPayout(env, fs, r.payout) });
+  }
+  if (path === 'payout/code' && req.method === 'POST') { // the code Paystack asked for, typed here instead of in its dashboard
+    const b = await req.json().catch(() => ({})), r = await fs.get('requests/' + String(b.requestId || '').replace(/[^\w-]/g, '_')), p = r?.payout, code = String(b.code || '').trim();
+    if (!p || r.status !== 'approved') throw new Fail(409, 'No transfer is waiting for a code');
+    if (!b.resend && !/^\d{4,10}$/.test(code)) throw new Fail(400, 'Enter the code Paystack sent');
+    if (!limit('code:' + me.uid, 10, 900000)) throw new Fail(429, 'Too many tries. Wait 15 minutes');
+    const tx = await paystack(env, p.mode, '/transfer/verify/' + p.ref); if (tx.status !== 'otp') return json({ status: await closePayout(fs, p.ref, tx) || tx.status });
+    if (b.resend) { await paystack(env, p.mode, '/transfer/resend_otp', { transfer_code: tx.transfer_code, reason: 'resend_otp' }); return json({ status: 'otp' }); }
+    await paystack(env, p.mode, '/transfer/finalize_transfer', { transfer_code: tx.transfer_code, otp: code });
+    return json({ status: await checkPayout(env, fs, p) });
   }
   if (path !== 'payout' || req.method !== 'POST') throw new Fail(404, 'Not found');
   if (!env.PAYOUT_KEY || !(keys(env).live || keys(env).test)) throw new Fail(503, 'Sending to mobile money is not set up yet');
@@ -386,7 +400,7 @@ export async function handle(req, env) {
     if (path === 'tfa') return await twoStep(req, fs);
     if (path === 'photo') return await photo(req, env, fs);
     if (path === 'payout/otp') return await transferCode(req, env, fs);
-    if (path === 'payout' || path === 'payout/status') return await payout(req, env, fs, path);
+    if (['payout', 'payout/status', 'payout/code'].includes(path)) return await payout(req, env, fs, path);
     if (path === 'pay' || path.startsWith('pay/')) return await pay(req, env, fs, path);
     throw new Fail(404, 'Not found');
   } catch (e) {
