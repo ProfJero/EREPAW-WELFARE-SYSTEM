@@ -386,14 +386,16 @@ async function twoStep(req, fs) {
   if (b.action !== 'verify') throw new Fail(404, 'Not found');
   const r = await fs.transact(async t => {
     const k = await fs.get(T, t); if (!k?.s) return { writes: [], result: { bad: 'Two-step sign-in is not set up' } };
-    if (k.until > Date.now()) return { writes: [], result: { bad: 'Too many wrong codes. Try again in 15 minutes' } };
+    if (k.until > Date.now()) return { writes: [], result: { bad: `Too many wrong codes. Wait ${Math.ceil((k.until - Date.now()) / 60000)} min, then enter a new code`, stop: true } };
     const step = await match(k.s, code), i = k.rc.indexOf(await sha1(me.uid + code));
     if (step > k.last) return { writes: [[T, { ...k, last: step, fails: 0 }], [M, allow]], result: {} };
     if (i >= 0) return { writes: [[T, { ...k, rc: k.rc.filter((_, n) => n !== i), fails: 0 }], [M, allow]], result: { recovery: true } };
+    // The right code, but it has been used once already, usually by signing out and straight back in. Not counted as a wrong one.
+    if (step) return { writes: [], result: { bad: 'You have already used that code. Wait for your app to show a new one', used: true } };
     const fails = (k.fails || 0) + 1;
-    return { writes: [[T, { ...k, fails: fails % 5, until: fails >= 5 ? Date.now() + 900000 : 0 }]], result: { bad: 'That code is not right' } };
+    return { writes: [[T, { ...k, fails: fails % 5, until: fails >= 5 ? Date.now() + 900000 : 0 }]], result: { bad: fails >= 5 ? 'Too many wrong codes. Wait 15 min, then enter a new code' : 'That code is not right', stop: fails >= 5 } };
   });
-  if (r.bad) throw new Fail(403, r.bad); return json({ ok: true, ...r });
+  if (r.bad) return json({ message: r.bad, used: !!r.used, stop: !!r.stop }, 403); return json({ ok: true, ...r });
 }
 
 /* ===== fingerprint and Face ID sign-in =====

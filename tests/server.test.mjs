@@ -163,7 +163,10 @@ test('two-step sign-in is enforced by the server and the rules', async () => {
   const { codes } = await call(a, 'tfa', { action: 'setup', secret, code: await totp(secret, now()) }); assert.equal(codes.length, 5); await getDoc(d(a, 'users/sa1'));
   await new Promise(r => setTimeout(r, 1100)); await signInWithEmailAndPassword(a.auth, 'sa@erepaw.invalid', 'Passw0rd!'); a.user = a.auth.currentUser;
   await no(getDoc(d(a, 'users/sa1'))); assert.equal((await buy(a, 'sa1', [M('05')])).s, 403); assert.equal((await call(a, 'tfa', { action: 'off' })).s, 403);
-  assert.equal((await call(a, 'tfa', { action: 'verify', code: await totp(secret, now()) })).s, 403, 'a code works once');
+  for (let i = 0; i < 6; i++) { const u = await call(a, 'tfa', { action: 'verify', code: await totp(secret, now() - 1) }); assert.ok(u.s === 403 && u.used && !u.stop, 'a code works once, and using it again is not a wrong code'); }
+  for (let i = 0; i < 5; i++) { const w = await call(a, 'tfa', { action: 'verify', code: 'nope' }); assert.equal(w.s, 403); assert.equal(w.stop, i === 4); }
+  { const l = await call(a, 'tfa', { action: 'verify', code: await totp(secret, now() + 1) }); assert.ok(l.stop && /1[45] min/.test(l.message), 'locked after five wrong codes'); }
+  await setDoc(d(await serverUser(), 'tfa/' + a.uid), { until: 0 }, { merge: true });
   assert.equal((await call(a, 'tfa', { action: 'verify', code: codes[0] })).recovery, true); await getDoc(d(a, 'users/sa1')); assert.equal((await call(a, 'tfa')).ok, true);
   assert.equal((await call(a, 'tfa', { action: 'off' })).ok, true); await getDoc(d(a, 'users/sa1'));
 });

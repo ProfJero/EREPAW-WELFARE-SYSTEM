@@ -1147,7 +1147,7 @@ let CFG={};const cfgReady=fetch('/api/config').then(r=>r.json()).then(c=>{CFG=c;
 async function srv(path,o={}){
  const t=await FB.token(),r=await fetch('/api/'+path,{...o,headers:{...(t?{Authorization:'Bearer '+t}:{}),...o.headers}}).catch(()=>{throw new Error('No internet connection')});
  if(r.ok&&/^image/.test(r.headers.get('content-type')))return r.blob();
- const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.message||'The server did not answer. Please try again.');return j;
+ const j=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(new Error(j.message||'The server did not answer. Please try again.'),{used:j.used,stop:j.stop});return j;
 }
 /* ===== loading feedback: a spinner on the button that was pressed, and a bar at the top while anything is being sent ===== */
 let busyN=0,busyT;
@@ -1877,7 +1877,7 @@ async function openIt(user){
    p=await FB.profile(user.uid);
   }
   if(p.active!==true)return logout('This account has been deactivated. Contact the administrator.');
-  if(p.tfa&&!await window.twoStep(typed))return logout('Two-step verification failed.');
+  if(p.tfa){const r=await window.twoStep(typed);if(r!==true)return logout(r)}
   if(!await FB.canOpen()){report('Lockdown',typed);return logout('The system is temporarily locked. Contact the administrator.')}
   DB=emptyDB();login=p;feed?.stop();feed=FB.listen(user.uid,p,onData,e=>{console.error(e);if(e.code==='resource-exhausted')toast(FULL,'err');else if(ready)logout('Your access was changed or your session ended. Please sign in again.')});
   await feed.ready;
@@ -3147,10 +3147,10 @@ const A='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 function ask(html){return new Promise(res=>{const d=document.createElement('div');d.className='tfa';d.innerHTML=`<div role="dialog">${html}<input autocomplete="one-time-code" aria-label="Code"><button type="button" class="btn primary" data-ok>Verify</button><button type="button" class="btn" data-no>Cancel</button></div>`;document.body.appendChild(d);const i=d.querySelector('input');i.focus();const done=v=>{d.remove();res(v)};d.querySelector('[data-ok]').onclick=()=>done(i.value.replace(/\s/g,''));d.querySelector('[data-no]').onclick=()=>done(null);i.onkeydown=e=>{if(e.key==='Enter')done(i.value.replace(/\s/g,''))}})}
 /* the server keeps the secret and checks the code; until it does, the database refuses this session */
 window.twoStep=async who=>{
- try{if((await srv('tfa')).ok)return true}catch(e){toast(e.message,'err');return false}
- for(let i=0,m='';i<3;i++){const c=await ask('<b>Two-step sign-in</b><span>'+(m?esc(m)+'. ':'')+'Enter the code from your authenticator app, or a recovery code.</span>');if(!c)break;
-  try{const r=await post('tfa',{action:'verify',code:c});if(r.recovery)setTimeout(()=>ME&&sec('Recovery code','med',ME.name+' signed in with a recovery code'),3000);return true}catch(e){m=e.message}}
- report('Failed code',who);return false};
+ try{if((await srv('tfa')).ok)return true}catch(e){return e.message}
+ let m='';for(let i=0;i<3;i++){const c=await ask('<b>Two-step sign-in</b><span>'+(m?esc(m)+'. ':'')+'Enter the code from your authenticator app, or a recovery code.</span>');if(!c){m='';break}
+  try{const r=await post('tfa',{action:'verify',code:c});if(r.recovery)setTimeout(()=>ME&&sec('Recovery code','med',ME.name+' signed in with a recovery code'),3000);return true}catch(e){m=e.message;if(e.stop)break;if(e.used)i--}}
+ report('Failed code',who);return m?m+'. You can also use one of your recovery codes.':'Sign-in cancelled. A two-step code is needed.'};
 Object.assign(actions,{
  async tfaOn(){if(!CFG.server)return toast('Two-step sign-in is not available right now','err');if(!CAN)return toast('Two-step sign-in needs a secure browser','err');const k=[...rnd(32)].map(b=>A[b&31]).join('');
   const c=await ask(`<b>Set up two-step sign-in</b><span>In your authenticator app, add an account using this setup key (time-based):</span><b style="word-break:break-all">${k.match(/.{4}/g).join(' ')}</b><span>Then enter the 6-digit code.</span>`);if(c===null)return;
