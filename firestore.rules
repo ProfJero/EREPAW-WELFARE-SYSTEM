@@ -83,7 +83,7 @@ service cloud.firestore {
       match /expenses/{id} {
         function waiting() { return get(/databases/$(database)/documents/erepaw/main/pending/$(id)).data; }
         function approvesWaiting() {
-          return isApprover() && exists(/databases/$(database)/documents/erepaw/main/pending/$(id))
+          return isApprover() && exists(/databases/$(database)/documents/erepaw/main/pending/$(id)) && !('rejectedBy' in waiting())
             && !existsAfter(/databases/$(database)/documents/erepaw/main/pending/$(id))
             && waiting().byId != me().memberId && request.resource.data.okBy == me().memberId
             && request.resource.data.diff(waiting()).affectedKeys().hasOnly(['approvedBy', 'okBy']);
@@ -105,7 +105,9 @@ service cloud.firestore {
         allow read: if isStaff();
         allow create: if isAdmin() || (canRecord() && request.resource.data.id == id && request.resource.data.byId == me().memberId
           && request.resource.data.amount is number && request.resource.data.amount > 0);
-        allow update: if isAdmin();
+        // A rejected payout stays here until its recorder has seen it. It can never be approved afterwards.
+        allow update: if isAdmin() || (isApprover() && resource.data.byId != me().memberId && !('rejectedBy' in resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rejectedBy', 'rejectedOn']) && request.resource.data.rejectedBy is string);
         allow delete: if isAdmin() || (canRecord() && resource.data.byId == me().memberId) || isApprover();
       }
 
@@ -144,6 +146,18 @@ service cloud.firestore {
           return isPayer() && !('payout' in resource.data) && (ok.size() < 1 || ok[0].id != me().memberId) && (ok.size() < 2 || ok[1].id != me().memberId)
             && (notOwn() || ok.size() == 2) && existsAfter(/databases/$(database)/documents/erepaw/main/expenses/$(request.resource.data.expenseId));
         }
+        // The Treasurer returns an approved request with a reason: both approvals are cleared, so it starts again.
+        function sendsBack() {
+          let ok = resource.data.get('approvals', []);
+          return isPayer() && !('payout' in resource.data) && (ok.size() < 1 || ok[0].id != me().memberId) && (ok.size() < 2 || ok[1].id != me().memberId)
+            && request.resource.data.approvals == [] && request.resource.data.sentBack.why is string && request.resource.data.sentBack.why.size() > 0 && request.resource.data.sentBack.why.size() <= 200;
+        }
+        // The member corrects it. Who it is for, the type and the amount cannot change.
+        function corrects() {
+          let r = request.resource.data;
+          return active() && !notOwn() && r.phone.matches('0[0-9]{9}') && r.net in ['mtn', 'vod', 'atl'] && r.momoName is string && r.momoName.size() <= 60
+            && r.note is string && r.note.size() <= 600 && r.proof.matches('(erepaw/[0-9a-f]{32})?');
+        }
         function goes(from, to) { return resource.data.status == from && request.resource.data.status in to; }
         allow read: if isStaff() || isServer() || (active() && resource.data.userId == me().memberId);
         allow create: if isAdmin() || (active() && request.resource.data.id == id
@@ -159,11 +173,13 @@ service cloud.firestore {
         // Cheap checks come first: Firestore allows 1,000 rule steps per save.
         allow update: if isServer() ? (resource.data.status == 'approved' && request.resource.data.status in ['approved', 'paid']
             && changed().hasOnly(['status', 'hist', 'expenseId', 'payout', 'tries']))
+          : addsHistory() && goes('approved', ['returned']) ? (changed().hasOnly(['status', 'hist', 'approvals', 'backs', 'sentBack']) && sendsBack())
+          : addsHistory() && goes('returned', ['submitted']) ? (changed().hasOnly(['status', 'hist', 'eventDate', 'note', 'proof', 'phone', 'net', 'momoName']) && corrects())
           : addsHistory() && 'approvals' in changed() ? signs()
           : addsHistory() && goes('submitted', ['declined']) && changed().hasOnly(['status', 'hist']) ? (isApprover() && notOwn())
-          : addsHistory() && goes('submitted', ['cancelled']) && changed().hasOnly(['status', 'hist']) ? (active() && !notOwn())
+          : addsHistory() && (goes('submitted', ['cancelled']) || goes('returned', ['cancelled'])) && changed().hasOnly(['status', 'hist']) ? (active() && !notOwn())
           : addsHistory() && goes('approved', ['paid']) && changed().hasOnly(['status', 'hist', 'expenseId']) ? mayPay()
-          : addsHistory() && request.resource.data.proof == '' && changed().hasOnly(['proof', 'hist']) && isStaff() && !(resource.data.status in ['submitted', 'approved']);
+          : addsHistory() && request.resource.data.proof == '' && changed().hasOnly(['proof', 'hist']) && isStaff() && !(resource.data.status in ['submitted', 'returned', 'approved']);
         allow update: if isAdmin();
         allow delete: if isAdmin();
       }
@@ -184,11 +200,15 @@ service cloud.firestore {
       match /payOrders/{id} { allow read, create, update: if isServer(); }
       match /tfa/{uid} { allow read, create, update: if isServer(); }
       match /mfa/{uid} { allow read, create, update: if isServer(); }
+      // The server's half of fingerprint and Face ID sign-in.
+      match /passkeys/{id} { allow read, write: if isServer(); }
 
       match /meta/settings { allow read: if isAdmin() || isServer() || active(); allow write: if isAdmin(); }
       match /meta/admin    { allow read, write: if isAdmin(); }
       // The Treasurer's name and phone, for the "Call Treasurer" button.
       match /meta/contact  { allow read: if isAdmin() || active(); allow write: if canRecord(); }
+      // Executives' names, titles and phone numbers, which members may see.
+      match /meta/execs    { allow read: if isAdmin() || active(); allow write: if canRecord(); }
       match /meta/private  { allow read: if canRecord(); allow write: if isAdmin(); }
       // Fund totals only, so members can see the balance without seeing other people's payments.
       match /meta/fund     { allow read: if isAdmin() || isServer() || active(); allow write: if canRecord() || isApprover() || isServer(); }

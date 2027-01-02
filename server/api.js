@@ -53,6 +53,7 @@ function store(env) {
   };
   const commit = (writes, seen) => call('commit', { writes: writes.map(([p, data, only]) => ({ update: { name: root + p, fields: fields(data) }, ...(only ? { updateMask: { fieldPaths: Object.keys(data) } } : {}),
     ...(seen?.has(p) ? { currentDocument: seen.get(p) } : seen && /^(payments|expenses)\//.test(p) ? { currentDocument: { exists: false } } : {}) })) });
+  const remove = paths => call('commit', { writes: paths.map(p => ({ delete: root + p })) });
   // All or nothing, and only if nothing that was read has changed since. Real Firestore refuses beginTransaction for
   // ordinary logins like the server's (the emulator allows it), so this works the way Google's web library does.
   async function transact(fn) {
@@ -73,7 +74,7 @@ function store(env) {
     const p = JSON.parse(atob(idToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
     return { uid: j.users[0].localId, authTime: p.auth_time };
   }
-  return { getMany, get: async (p, t) => (await getMany([p], t))[0], query, commit, transact, identify };
+  return { getMany, get: async (p, t) => (await getMany([p], t))[0], query, commit, remove, transact, identify };
 }
 
 /* the signed-in member, checked the same way as in firestore.rules */
@@ -110,6 +111,9 @@ async function paystack(env, mode, path, body) {
   return j.data;
 }
 const FEE = 1; // GHS added to each month at Paystack. It is not part of the dues, so the records and the fund never include it.
+// Dues can change from a given month on (settings.rates), so each month keeps its own price. Same rule as rateFor in the page.
+const rateFor = (s, month) => { let a = s.rates?.length ? s.rates[0].amount : s.amount; for (const r of s.rates || []) if (r.from <= month) a = r.amount; return Number(a); };
+const priceOf = (o, month) => o.prices?.[month] ?? o.each;
 const taken = o => o.pesewas / 100;
 /* saves a confirmed payment exactly once, however many times it is reported */
 async function settle(env, fs, ref, tx) {
@@ -132,12 +136,12 @@ async function settle(env, fs, ref, tx) {
     const paid = new Set(old.filter(p => !p.void).map(p => p.month)), fresh = order.months.filter(m => !paid.has(m)), twice = order.months.filter(m => paid.has(m));
     const writes = [], next = (counter?.next ?? 1000) + (fresh.length ? 1 : 0), receipt = fresh.length ? 'ERP-' + next : '', name = u?.name || order.name;
     const rows = fresh.map(month => { const n = old.filter(p => p.month === month).length;
-      return { id: `${order.memberId}_${month}${n ? '_' + (n + 1) : ''}`, userId: order.memberId, name, month, amount: order.each, date: today(), method: `Paystack${test ? ' TEST' : ''} · ${how(tx)}`, note: ref, receipt, by: order.by, byName: 'Paystack online', void: false, paystackRef: ref, ...(test ? { test: true } : {}) }; });
+      return { id: `${order.memberId}_${month}${n ? '_' + (n + 1) : ''}`, userId: order.memberId, name, month, amount: priceOf(order, month), date: today(), method: `Paystack${test ? ' TEST' : ''} · ${how(tx)}`, note: ref, receipt, by: order.by, byName: 'Paystack online', void: false, paystackRef: ref, ...(test ? { test: true } : {}) }; });
     rows.forEach(r => writes.push(['payments/' + r.id, r]));
-    if (fresh.length) { writes.push(['meta/counter', { next }]); if (fund) writes.push(['meta/fund', { col: Math.round((fund.col + order.each * fresh.length) * 100) / 100, sp: fund.sp }]); }
+    if (fresh.length) { writes.push(['meta/counter', { next }]); if (fund) writes.push(['meta/fund', { col: Math.round((fund.col + fresh.reduce((n, m) => n + priceOf(order, m), 0)) * 100) / 100, sp: fund.sp }]); }
     const at = new Date().toISOString();
     writes.push(['log/pay-' + ref, { id: 'pay-' + ref, t: at, by: 'Paystack', uid: 'server', text: `${receipt || 'No receipt'}: ${name} paid ${fresh.length} month(s) online${test ? ', test payment' : ''} (${ref})` }]);
-    if (twice.length && !test) writes.push(['sec/pay-' + ref, { id: 'pay-' + ref, t: at, type: 'Payment', sev: 'high', uid: 'server', text: `Refund due to ${name}: ${twice.join(', ')} already paid when Paystack ${ref} arrived (GHS ${(order.each + (order.fee || 0)) * twice.length})` }]);
+    if (twice.length && !test) writes.push(['sec/pay-' + ref, { id: 'pay-' + ref, t: at, type: 'Payment', sev: 'high', uid: 'server', text: `Refund due to ${name}: ${twice.join(', ')} already paid when Paystack ${ref} arrived (GHS ${twice.reduce((n, m) => n + priceOf(order, m) + (order.fee || 0), 0)})` }]);
     const o = { ...order, status: 'paid', receipt, twice: test ? [] : twice, paidAt: at, ...(test ? { test: true } : {}) };
     writes.push(['payOrders/' + ref, o]);
     return { writes, result: { ...o, rows } };
@@ -207,13 +211,14 @@ async function pay(req, env, fs, path) {
     if (s.status === 'paid') return json(view(s));
     if (s.status === 'pending' && (o.mode || 'live') === mode && s.live !== 'abandoned' && Date.now() - new Date(o.t) < 300000) throw new Fail(409, 'A payment is still waiting for approval. Approve it on the phone, or try again in 5 minutes');
   }
-  const now = monthIdx(today().slice(0, 7)), from = Math.max(monthIdx(me.settings.startMonth), monthIdx(u.joined)), done = new Set(paid.filter(p => !p.void).map(p => p.month));
+  const lastMonth = Number(today().slice(0, 4)) * 12 + 23, from = Math.max(monthIdx(me.settings.startMonth), monthIdx(u.joined)), done = new Set(paid.filter(p => !p.void).map(p => p.month));
   const months = [...new Set((Array.isArray(b.months) ? b.months : []).map(String))].sort();
-  if (!months.length || months.length > 60 || months.some(m => !/^\d{4}-(0[1-9]|1[0-2])$/.test(m) || monthIdx(m) < from || monthIdx(m) > now + 12)) throw new Fail(400, 'Choose the months to pay for');
+  if (!months.length || months.length > 60 || months.some(m => !/^\d{4}-(0[1-9]|1[0-2])$/.test(m) || monthIdx(m) < from || monthIdx(m) > lastMonth)) throw new Fail(400, 'Choose the months to pay for');
   if (months.some(m => done.has(m))) throw new Fail(409, 'One of these months is already paid. Close this and open it again');
-  const each = Number(me.settings.amount), dues = Math.round(each * 100) * months.length, pesewas = dues + FEE * 100 * months.length, ref = 'erepaw-' + rand(12);
-  if (!(dues > 0)) throw new Fail(400, 'The monthly amount is not set');
-  const order = { ref, memberId: id, name: u.name, months, each, fee: FEE, amount: dues / 100, pesewas, by: me.id, uid: me.uid, mode, status: 'pending', t: new Date().toISOString() };
+  const prices = Object.fromEntries(months.map(m => [m, rateFor(me.settings, m)])), dues = months.reduce((n, m) => n + Math.round(prices[m] * 100), 0), pesewas = dues + FEE * 100 * months.length, ref = 'erepaw-' + rand(12);
+  if (!months.every(m => prices[m] > 0)) throw new Fail(400, 'The monthly amount is not set');
+  if (typeof b.dues === 'number' && Math.round(b.dues * 100) !== dues) throw new Fail(409, 'The monthly dues were just changed. Refresh the page and try again');
+  const order = { ref, memberId: id, name: u.name, months, prices, fee: FEE, amount: dues / 100, pesewas, by: me.id, uid: me.uid, mode, status: 'pending', t: new Date().toISOString() };
   await fs.commit([['payOrders/' + ref, order]]);
   const origin = new URL(req.url).origin;
   // Paystack needs an email address. Members have none, so a placeholder on this site is used.
@@ -342,11 +347,16 @@ async function photo(req, env, fs) {
     if (!limit('photo:' + me.uid, 10, 3600000)) throw new Fail(429, 'Too many photos. Try again later');
     const buf = await req.arrayBuffer(), h = new Uint8Array(buf);
     if (buf.byteLength > 3e6 || h[0] !== 0xff || h[1] !== 0xd8) throw new Fail(400, 'That photo cannot be used');
-    const id = 'erepaw/' + rand(16); await send('upload', { public_id: id, type: 'authenticated' }, new Blob([buf], { type: 'image/jpeg' })); return json({ id });
+    let id = 'erepaw/' + rand(16), again = {}; const fix = new URL(req.url).searchParams.get('request');
+    if (fix) { // correcting a returned request: the new photo takes the place of the old one
+      const q = await fs.get('requests/' + fix.replace(/[^\w-]/g, '_')); if (!q || q.userId !== me.id || q.status !== 'returned') throw new Fail(403, 'This request cannot be changed now');
+      if (/^erepaw\/[0-9a-f]{32}$/.test(q.proof || '')) { id = q.proof; again = { overwrite: 'true', invalidate: 'true' }; }
+    }
+    await send('upload', { public_id: id, type: 'authenticated', ...again }, new Blob([buf], { type: 'image/jpeg' })); return json({ id });
   }
   const r = await fs.get('requests/' + (new URL(req.url).searchParams.get('request') || '').replace(/[^\w-]/g, '_'));
   if (!r || !/^erepaw\/[0-9a-f]{32}$/.test(r.proof || '') || (r.userId !== me.id && !me.staff)) throw new Fail(404, 'Photo not found');
-  if (req.method === 'DELETE') { if (!me.staff || (!me.admin && ['submitted', 'approved'].includes(r.status))) throw new Fail(403, 'You cannot remove this photo'); await send('destroy', { public_id: r.proof, type: 'authenticated', invalidate: 'true' }); return json({ ok: true }); }
+  if (req.method === 'DELETE') { if (!me.staff || (!me.admin && ['submitted', 'returned', 'approved'].includes(r.status))) throw new Fail(403, 'You cannot remove this photo'); await send('destroy', { public_id: r.proof, type: 'authenticated', invalidate: 'true' }); return json({ ok: true }); }
   const img = await fetch(env.CLOUDINARY_VIEW ? env.CLOUDINARY_VIEW + r.proof : await photoUrl(cloud, r.proof, secret)); if (!img.ok) throw new Fail(502, 'The photo could not be opened');
   return new Response(img.body, { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' } });
 }
@@ -386,6 +396,67 @@ async function twoStep(req, fs) {
   if (r.bad) throw new Fail(403, r.bad); return json({ ok: true, ...r });
 }
 
+/* ===== fingerprint and Face ID sign-in =====
+   The device keeps the password encrypted; this side keeps the key (passkeys/, readable by the server only) and gives it
+   out only for a fresh signature from that device's own fingerprint or face check. Neither half is of use alone. */
+const unb = t => Uint8Array.from(atob(String(t || '').replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)), b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const sha256 = async b => new Uint8Array(await crypto.subtle.digest('SHA-256', b));
+const mac = async (env, t) => hex(await crypto.subtle.sign('HMAC', await crypto.subtle.importKey('raw', te.encode('passkey:' + env.SERVER_PASSWORD), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), te.encode(t)));
+/* browsers sign with DER; the verifier needs two 32-byte numbers */
+const rawSig = d => { const o = new Uint8Array(64); let i = d[1] & 128 ? 3 : 2; for (const at of [0, 32]) { const n = d[i + 1]; let v = d.slice(i + 2, i + 2 + n); i += 2 + n; while (v.length > 32 && v[0] === 0) v = v.slice(1); if (v.length > 32) throw new Error('bad signature'); o.set(v, at + 32 - v.length); } return o; };
+/* checks what the browser signed: our challenge, our address, this purpose, and that a finger, face or screen lock was used */
+async function ceremony(req, env, b, type, purpose) {
+  const url = new URL(req.url), client = unb(b.client), auth = unb(b.auth), c = JSON.parse(new TextDecoder().decode(client));
+  const [at, nonce, sum] = new TextDecoder().decode(unb(c.challenge)).split('.');
+  if (c.type !== type || c.origin !== url.origin || !same(String(sum), await mac(env, `${purpose}.${at}.${nonce}`)) || hex(auth.slice(0, 32)) !== hex(await sha256(te.encode(url.hostname))) || (auth[32] & 5) !== 5) throw new Error('bad ceremony');
+  if (Date.now() - Number(at) > 150000) throw new Fail(403, 'That took too long. Please try again');
+  return { at: Number(at), auth, signed: new Uint8Array([...auth, ...await sha256(client)]), count: new DataView(auth.buffer).getUint32(33) };
+}
+async function passkey(req, env, fs) {
+  const b = await req.json().catch(() => ({})), ip = req.headers.get('CF-Connecting-IP') || '', NO = 'Fingerprint or Face ID did not work. Use your password';
+  if (!env.SERVER_PASSWORD) throw new Fail(503, 'The server is not set up yet');
+  const doc = async id => { if (!/^[\w-]{16,1400}$/.test(id || '')) throw new Fail(400, NO); return 'passkeys/' + hex(await sha256(te.encode(id))); };
+  const start = async p => { const t = `${Date.now()}.${rand(16)}`; return json({ challenge: `${t}.${await mac(env, `${p}.${t}`)}` }); };
+  const checked = async (...a) => { try { return await ceremony(req, env, b, ...a); } catch (e) { if (e instanceof Fail) throw e; throw new Fail(403, NO); } };
+  try {
+    if (b.action === 'start' && !b.add) { if (!limit('pk:' + ip, 30, 600000)) throw new Fail(429, 'Too many attempts. Use your password'); return await start('open'); }
+    if (b.action === 'open') {
+      if (!limit('pko:' + ip, 30, 600000)) throw new Fail(429, 'Too many attempts. Use your password');
+      const path = await doc(b.id), c = await checked('webauthn.get', 'open');
+      return json(await fs.transact(async t => {
+        const k = await fs.get(path, t); if (!k) throw new Fail(403, 'Fingerprint sign-in was turned off for this device. Use your password');
+        let good = false;
+        try {
+          const ec = k.alg === -7, key = await crypto.subtle.importKey('spki', unb(k.pk), ec ? { name: 'ECDSA', namedCurve: 'P-256' } : { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']), sig = unb(b.sig);
+          good = await crypto.subtle.verify(ec ? { name: 'ECDSA', hash: 'SHA-256' } : 'RSASSA-PKCS1-v1_5', key, ec ? rawSig(sig) : sig, c.signed);
+        } catch (e) { /* not a signature */ }
+        // A signature works once: each needs a newer challenge than the last, and a higher count where the device counts.
+        if (!good || c.at <= k.last || ((c.count || k.count) && c.count <= k.count)) throw new Fail(403, NO);
+        const login = await fs.get('logins/' + k.uid); if (login?.active !== true) throw new Fail(403, 'This account no longer has access');
+        return { writes: [[path, { ...k, last: c.at, count: c.count }]], result: { key: k.key } };
+      }));
+    }
+    const me = await member(req, fs);
+    if (b.action === 'start') return await start('add:' + me.uid);
+    const own = async id => { const p = await doc(id); return (await fs.get(p))?.uid === me.uid ? [p] : []; };
+    if (b.action === 'add') {
+      if (!limit('pka:' + me.uid, 10, 3600000)) throw new Fail(429, 'Too many attempts. Try again later');
+      const path = await doc(b.id), c = await checked('webauthn.create', 'add:' + me.uid), n = new DataView(c.auth.buffer).getUint16(53);
+      if (!(c.auth[32] & 64) || b64u(c.auth.slice(55, 55 + n)) !== b.id || ![-7, -257].includes(b.alg) || String(b.pk).length > 1000) throw new Fail(400, NO);
+      if (await fs.get(path)) throw new Fail(409, NO);
+      const key = b64u(crypto.getRandomValues(new Uint8Array(32)));
+      await fs.commit([[path, { id: path.slice(9), uid: me.uid, pk: b.pk, alg: b.alg, key, count: c.count, last: c.at, t: new Date().toISOString() }]]);
+      if (b.old && b.old !== b.id) { const o = await own(b.old); if (o.length) await fs.remove(o); }
+      return json({ key });
+    }
+    if (b.action === 'remove') { const o = await own(b.id); if (o.length) await fs.remove(o); return json({ ok: true }); }
+    if (b.action === 'clear') { // the password changed
+      const ids = await fs.query('passkeys', { uid: me.uid }, 50); if (ids.length) await fs.remove(ids.map(x => 'passkeys/' + x.id)); return json({ ok: true });
+    }
+    throw new Fail(404, 'Not found');
+  } catch (e) { if (e.code === 'PERMISSION_DENIED' || /PERMISSION_DENIED/.test(e.message)) throw new Fail(503, 'Fingerprint sign-in starts working once the administrator publishes the updated security rules'); throw e; }
+}
+
 /* sign-in problems happen before anyone is signed in, so the page reports them here for the Security Centre */
 const EVENTS = { 'Failed sign-in': ['low', n => `Wrong sign-in for "${n}"`], Lockout: ['high', n => `Repeated wrong passwords for "${n}"`], Blocked: ['med', n => `Sign-in attempt on locked username "${n}"`], 'Failed code': ['med', n => `Two-step check not passed for "${n}"`], Lockdown: ['med', n => `Sign-in refused during lockdown for "${n}"`] };
 async function event(req, fs) {
@@ -403,6 +474,7 @@ export async function handle(req, env) {
     if (!['pay/status', 'pay/name', 'payout/status', 'photo', 'tfa'].includes(path) && req.method !== 'POST') throw new Fail(405, 'Not allowed');
     if (path === 'event') return await event(req, fs);
     if (path === 'tfa') return await twoStep(req, fs);
+    if (path === 'passkey') return await passkey(req, env, fs);
     if (path === 'photo') return await photo(req, env, fs);
     if (path === 'payout/otp') return await transferCode(req, env, fs);
     if (['payout', 'payout/status', 'payout/code'].includes(path)) return await payout(req, env, fs, path);

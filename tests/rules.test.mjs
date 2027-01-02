@@ -98,6 +98,31 @@ test('welfare requests: apply, decide, pay, never on your own', async () => {
   await both(treas); await no(setDoc(d(treas, 'expenses/w2'), { ...x, id: 'w2' }));
   await setDoc(d(exec, 'requests/r2'), rq({ id: 'r2', userId: 'e1' })); await no(set(exec, step('submitted', { approvals: [A] }), 'r2')); await no(set(exec, step('declined'), 'r2')); await set(exec, step('cancelled'), 'r2');
 });
+test('welfare requests: the Treasurer sends back with a reason, the member corrects, approvals start again', async () => {
+  const A = { id: 'e1', name: 'E1' }, B = { id: 'e2', name: 'E2' }, hist = [{ t: 'a', by: 'm', text: 'Submitted' }], more = [...hist, { t: 'b', by: 'x', text: 'x' }], sentBack = { why: 'Wrong number', by: 'T', t: 'z' };
+  const base = o => rq({ id: 'b1', status: 'approved', approvals: [A, B], hist, ...o }), set = (u, o) => updateDoc(d(u, 'requests/b1'), o), back = { status: 'returned', hist: more, approvals: [], backs: 1, sentBack };
+  await setDoc(d(owner, 'requests/b1'), base());
+  for (const u of [mem, exec, exec3]) await no(set(u, back));
+  await no(set(treas, { ...back, approvals: [A] })); await no(set(treas, { ...back, sentBack: { why: '' } })); await no(set(treas, { ...back, amount: 1 })); await no(set(treas, { ...back, hist }));
+  await setDoc(d(owner, 'requests/b1'), base({ payout: { ref: 'x' } })); await no(set(treas, back)); // money already on its way
+  await setDoc(d(owner, 'requests/b1'), base()); await set(treas, back);
+  const h3 = [...more, { t: 'c', by: 'm', text: 'Corrected' }], fix = { status: 'submitted', hist: h3, note: 'better', phone: '0240000001', net: 'mtn', momoName: 'M', eventDate: '2026-01-02' };
+  for (const u of [mem2, treas, exec]) await no(set(u, fix));
+  await no(set(mem, { ...fix, amount: 301 })); await no(set(mem, { ...fix, type: 'Wedding' })); await no(set(mem, { ...fix, phone: '12' })); await no(set(mem, { ...fix, approvals: [A, B] })); await no(set(mem, { ...fix, status: 'approved' })); await no(set(mem, { ...fix, proof: 'https://evil' }));
+  await no(set(exec, { status: 'submitted', hist: h3, approvals: [A] }));
+  await set(mem, fix); const h4 = [...h3, {}]; await no(set(exec2, { status: 'approved', hist: h4, approvals: [A, B] })); await set(exec, { status: 'submitted', hist: h4, approvals: [A] }); await set(exec2, { status: 'approved', hist: [...h4, {}], approvals: [A, B] });
+  await setDoc(d(owner, 'requests/b1'), base({ status: 'returned', approvals: [], sentBack })); await no(set(mem2, { status: 'cancelled', hist: more })); await set(mem, { status: 'cancelled', hist: more });
+  await setDoc(d(owner, 'requests/b1'), base({ status: 'paid', expenseId: 'zz' })); for (const u of [treas, exec, mem]) await no(set(u, { status: 'voided', hist: more })); await set(owner, { status: 'voided', hist: more });
+});
+test('a rejected payout is kept for its recorder and can never be approved', async () => {
+  const p = { id: 'j1', amount: 40, category: 'Admin', beneficiary: 'Printer', by: 'T', byId: 't1' }, no1 = { rejectedBy: 'E1', rejectedOn: '2026-01-01' }; await setDoc(d(treas, 'pending/j1'), p);
+  for (const u of [treas, exec3, mem]) await no(updateDoc(d(u, 'pending/j1'), no1)); await no(updateDoc(d(exec, 'pending/j1'), { ...no1, amount: 1 })); await updateDoc(d(exec, 'pending/j1'), no1);
+  const w = writeBatch(exec2.db); w.delete(d(exec2, 'pending/j1')); w.set(d(exec2, 'expenses/j1'), { ...p, ...no1, approvedBy: 'x', okBy: 'e2' }); await no(w.commit()); await deleteDoc(d(treas, 'pending/j1'));
+});
+test('executive contacts are for members; fingerprint keys are for the server only', async () => {
+  await no(setDoc(d(mem, 'meta/execs'), { list: [] })); await no(setDoc(d(exec, 'meta/execs'), { list: [] })); await setDoc(d(treas, 'meta/execs'), { list: [] }); await getDoc(d(mem, 'meta/execs')); await no(getDoc(d(anon, 'meta/execs'))); await no(getDoc(d(stranger, 'meta/execs')));
+  await setDoc(d(server, 'passkeys/x'), { uid: 'u', key: 'k' }); for (const u of [owner, treas, mem, anon]) { await no(getDoc(d(u, 'passkeys/x'))); await no(setDoc(d(u, 'passkeys/x'), {})); await no(getDocs(c(u, 'passkeys'))); } await deleteDoc(d(server, 'passkeys/x'));
+});
 test('other payouts count only after a second person approves them', async () => {
   const p = { id: 'q1', amount: 40, category: 'Admin', beneficiary: 'Printer', by: 'T', byId: 't1' }, ok = u => { const w = writeBatch(u.db); w.delete(d(u, 'pending/q1')); w.set(d(u, 'expenses/q1'), { ...p, approvedBy: 'x', okBy: u === exec ? 'e1' : u === treas ? 't1' : 'e3' }); return w.commit(); };
   await no(setDoc(d(exec, 'pending/q1'), { ...p, byId: 'e1' })); await no(setDoc(d(treas, 'pending/q1'), { ...p, byId: 'e1' })); await setDoc(d(treas, 'pending/q1'), p); await no(updateDoc(d(treas, 'pending/q1'), { amount: 4000 }));

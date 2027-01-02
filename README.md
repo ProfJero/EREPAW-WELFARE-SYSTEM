@@ -42,6 +42,16 @@ If a payment arrives for a month already paid, or for the wrong amount, it appea
 - **Send to mobile money** is hidden until the secret `PAYOUT_KEY` is set: a long password that only the Treasurer knows. It uses Paystack Transfers, which must be enabled on the business and need money in the Paystack balance. The server rechecks the approvals, amount and number, and starts each transfer once.
 - If Paystack asks for a code (OTP) on every transfer, the admin turns that off in **Settings → Paystack code (OTP) for each transfer**, once for test and once for live. Paystack sends the business owner one last code to confirm it. While it is on, the Treasurer types each transfer's code on the site. Paystack sends no code in test mode, so test payouts (only those) can be finished without one.
 
+- The Treasurer can **send back** an approved request with a reason. The member corrects it and both approvals start again. Payouts are **voided**, never deleted.
+
+## Monthly dues over time
+
+`meta/settings.rates` lists each amount and the month it starts from, so changing the dues never changes what was owed before. The page (`rateFor`) and the server (`rateFor` in `server/api.js`) use the same rule; change both together.
+
+## Fingerprint and Face ID
+
+Each person turns it on per device in **Profile**. The device keeps the password encrypted; the key is in `passkeys/`, which only the server can read, and the server gives it out only after checking a fresh WebAuthn signature. The normal sign-in then runs, so two-step, lockdown and disabled accounts still apply. Changing the password turns it off on every device. It is tied to the site's address, so a new domain means turning it on again.
+
 ## Staying inside Firebase's free (Spark) plan
 
 The free plan allows 50,000 document reads, 20,000 writes and 20,000 deletes a day, and the count restarts at midnight Pacific time (07:00 or 08:00 in Ghana). A full reload by staff reads every member, payment and payout once. Because of that:

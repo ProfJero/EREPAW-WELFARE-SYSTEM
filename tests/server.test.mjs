@@ -1,7 +1,7 @@
 // Tests of the server side (server/api.js) against the emulators and stand-ins for Paystack and Cloudinary.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHmac, createHash, generateKeyPairSync, sign as nodeSign, randomBytes } from 'node:crypto';
 import { getDoc, getDocs, setDoc, updateDoc, query, where } from 'firebase/firestore';
 import { signInWithEmailAndPassword } from 'firebase/auth';
 import { AP, FP, P, who, d, c, no, makeServer } from './helpers.mjs';
@@ -173,6 +173,38 @@ test('proof photos stay private', async () => {
   await setDoc(d(owner, 'requests/p1'), { id: 'p1', userId: 'sa1', status: 'paid', proof: id });
   assert.equal((await call(a, 'photo?request=p1')).image, true); assert.equal((await call(treas, 'photo?request=p1')).image, true); assert.equal((await call(b, 'photo?request=p1')).s, 404);
   const del = u => call(u, 'photo?request=p1', null, { method: 'DELETE' }); assert.equal((await del(a)).s, 403); assert.equal((await del(treas)).ok, true); assert.equal(F.photos[id], undefined);
+});
+test('correcting a returned request replaces its photo, and only then', async () => {
+  const jpg = n => new Uint8Array([0xff, 0xd8, n]), { id } = await call(a, 'photo', jpg(1)); const put = (u, n) => call(u, 'photo?request=p2', jpg(n));
+  await setDoc(d(owner, 'requests/p2'), { id: 'p2', userId: 'sa1', status: 'submitted', proof: id }); assert.equal((await put(a, 2)).s, 403);
+  await updateDoc(d(owner, 'requests/p2'), { status: 'returned' }); assert.equal((await put(b, 2)).s, 403); const was = F.photos[id]; assert.equal((await put(a, 2)).id, id); assert.notDeepEqual(F.photos[id], was);
+});
+test('dues that changed: every month is charged, saved and refunded at its own price', async () => {
+  await updateDoc(d(owner, 'meta/settings'), { amount: 80, rates: [{ from: '0000-00', amount: 50 }, { from: M('06'), amount: 80 }] }); await setDoc(d(owner, 'users/sr1'), { id: 'sr1', name: 'R', contributes: true, active: true, joined: M('01') });
+  const r = await buy(treas, 'sr1', [M('05'), M('06')], { dues: 130 }); assert.equal(F.tx[r.reference].amount, 13200); assert.equal((await buy(treas, 'sr1', [M('05')], { dues: 80 })).s, 409, 'the page showed another amount');
+  const before = (await getDoc(d(owner, 'meta/fund'))).data().col; F.tx[r.reference].status = 'success'; await call(treas, 'pay/status?ref=' + r.reference);
+  assert.deepEqual((await paid('sr1')).sort((x, y) => x.month.localeCompare(y.month)).map(x => x.amount), [50, 80]); assert.equal((await getDoc(d(owner, 'meta/fund'))).data().col, before + 130);
+  assert.equal((await buy(treas, 'sr1', [`${Y + 1}-12`])).status, 'open', 'to the end of next year'); assert.equal((await buy(treas, 'sr1', [`${Y + 2}-01`])).s, 400);
+  await updateDoc(d(owner, 'meta/settings'), { amount: 50, rates: [] });
+});
+test('fingerprint sign-in: only a fresh signature from that device opens its key', async () => {
+  const b64 = x => Buffer.from(x).toString('base64url'), sha = x => createHash('sha256').update(x).digest(), SITE = 'https://erepaw.pages.dev';
+  const device = (rsa) => { const k = rsa ? generateKeyPairSync('rsa', { modulusLength: 2048 }) : generateKeyPairSync('ec', { namedCurve: 'P-256' }), id = randomBytes(32); let n = 0;
+    const client = (type, ch, origin = SITE) => Buffer.from(JSON.stringify({ type, challenge: b64(ch), origin })), auth = (flags, host = 'erepaw.pages.dev', more = Buffer.alloc(0)) => { const c = Buffer.alloc(4); c.writeUInt32BE(++n); return Buffer.concat([sha(host), Buffer.from([flags]), c, more]); };
+    return { id: b64(id),
+      add: (ch, o = {}) => ({ action: 'add', id: b64(id), client: b64(client('webauthn.create', ch, o.origin)), auth: b64(auth(o.flags ?? 0x45, o.host, Buffer.concat([Buffer.alloc(16), Buffer.from([0, 32]), id]))), pk: b64(k.publicKey.export({ type: 'spki', format: 'der' })), alg: rsa ? -257 : -7 }),
+      open: (ch, o = {}) => { const c = client(o.type || 'webauthn.get', ch, o.origin), x = auth(o.flags ?? 5, o.host); return { action: 'open', id: b64(id), client: b64(c), auth: b64(x), sig: b64(nodeSign('sha256', Buffer.concat([x, sha(c)]), (o.as || k).privateKey)) }; }, k }; };
+  const go = (u, body) => call(u, 'passkey', body), ask = async (u, add) => (await go(u, { action: 'start', add })).challenge, one = device(), two = device(true);
+  assert.equal((await go(null, { action: 'start', add: true })).s, 401); assert.equal((await go(null, one.add('x'))).s, 401);
+  assert.equal((await go(a, one.add(await ask(null)))).s, 403, 'a sign-in challenge cannot enrol'); assert.equal((await go(a, one.add(await ask(b, true)))).s, 403, 'nor one made for someone else'); assert.equal((await go(a, one.add(await ask(a, true), { flags: 0x41 }))).s, 403, 'finger or face is required');
+  const { key } = await go(a, one.add(await ask(a, true))); assert.equal(Buffer.from(key, 'base64url').length, 32); assert.equal((await go(b, one.add(await ask(b, true)))).s, 409, 'nobody can take over a device'); assert.ok((await go(b, two.add(await ask(b, true)))).key);
+  const good = one.open(await ask()), got = await go(null, good); assert.equal(got.key, key); assert.equal((await go(null, good)).s, 403, 'works once'); assert.ok((await go(null, two.open(await ask()))).key, 'RSA devices too');
+  for (const [why, o] of [['another key', { as: device().k }], ['another site', { origin: 'https://evil.example' }], ['another address', { host: 'evil.example' }], ['no finger or face', { flags: 1 }], ['another purpose', { type: 'webauthn.create' }]]) { const r = await go(null, one.open(await ask(), o)); assert.equal(r.s, 403, why); assert.equal(r.key, undefined); }
+  assert.equal((await go(null, one.open(`${Date.now()}.00.ff`))).s, 403, 'made-up challenge');
+  const ch = await ask(), now = Date.now; Date.now = () => now() + 200000; try { assert.match((await go(null, one.open(ch))).message, /too long/); } finally { Date.now = now; }
+  for (const junk of [{ action: 'open' }, { action: 'open', id: one.id, client: '!!', auth: '', sig: '' }, { ...one.open(await ask()), sig: 'AAAA' }, { ...one.open(await ask()), id: device().id }]) assert.ok([400, 403].includes((await go(null, junk)).s));
+  await updateDoc(d(owner, 'logins/' + a.uid), { active: false }); assert.match((await go(null, one.open(await ask()))).message, /no longer/); await updateDoc(d(owner, 'logins/' + a.uid), { active: true });
+  await go(b, { action: 'remove', id: one.id }); assert.ok((await go(null, one.open(await ask()))).key, 'others cannot remove it'); await go(a, { action: 'clear' }); assert.match((await go(null, one.open(await ask()))).message, /turned off/); assert.ok((await go(null, two.open(await ask()))).key);
 });
 test('sign-in problems are reported with fixed wording and a limit', async () => {
   assert.equal((await call(null, 'event', { type: 'Hacked', user: 'x' })).s, 400); let last;
